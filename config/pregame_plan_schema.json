@@ -1,0 +1,37 @@
+{
+  "type": "object",
+  "properties": {
+    "role_identity": {
+      "type": "string",
+      "description": "Your core identity/role in this specific 10-champion matchup in Simplified Chinese, <= 34 chars."
+    },
+    "early_game": {
+      "type": "string",
+      "description": "What to focus on in early game (0-14 min: laning, wave, grubs/first dragon), <= 38 chars."
+    },
+    "mid_game": {
+      "type": "string",
+      "description": "What to focus on in mid game (14-25 min: side-lane, tempo, vision, dragon/herald), <= 38 chars."
+    },
+    "late_game": {
+      "type": "string",
+      "description": "What to focus on in late game (25+ min: Baron, elder, win condition), <= 38 chars."
+    },
+    "teamfight_plan": {
+      "type": "string",
+      "description": "How to play teamfights: positioning, engage timing, target priority, key enemy skills to watch, <= 52 chars."
+    },
+    "compact_memory": {
+      "type": "string",
+      "description": "Dense 1-2 sentence strategic summary passed into in-game live coach memory, <= 80 chars."
+    }
+  },
+  "required": [
+    "role_identity",
+    "early_game",
+    "mid_game",
+    "late_game",
+    "teamfight_plan",
+    "compact_memory"
+  ]
+}

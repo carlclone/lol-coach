@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "properties": {
+    "draft_summary": {
+      "type": "string",
+      "description": "One concise Chinese sentence summarizing current draft needs (e.g. 缺前排开团或AP伤害), <= 32 chars."
+    },
+    "recommendations": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "properties": {
+          "champion": {
+            "type": "string",
+            "description": "Recommended champion name in Chinese."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Concise reason combining matchup counter and team synergy, <= 28 chars."
+          }
+        },
+        "required": ["champion", "reason"]
+      }
+    }
+  },
+  "required": ["draft_summary", "recommendations"]
+}

@@ -11,13 +11,26 @@ from typing import Any
 
 from pynput import keyboard
 
-from lol_coach.agy_bridge import AgyAuthError, AgyCoachSession, CoachDecision
+from lol_coach.agy_bridge import (
+    AgyAuthError,
+    AgyCoachSession,
+    AgyPreGameAdvisor,
+    ChampPickAdvice,
+    ChampRecommendation,
+    CoachDecision,
+    PreGamePlan,
+)
 from lol_coach.collector import (
     LiveClientCollector,
     format_game_time,
     parse_all_game_data,
 )
 from lol_coach.config import AppConfig, load_config
+from lol_coach.lcu_client import (
+    ChampSelectSnapshot,
+    LcuClient,
+    parse_champ_select_session,
+)
 from lol_coach.overlay import ClickThroughOverlay
 from lol_coach.trigger import EventTrigger
 from lol_coach.vision import (
@@ -51,8 +64,36 @@ def _match_hotkey(key: keyboard.Key | keyboard.KeyCode | None, target_name: str)
     return False
 
 
+def _log_champ_picks(advice: ChampPickAdvice) -> None:
+    rec_text = " | ".join(f"{r.champion}({r.reason})" for r in advice.recommendations)
+    logger.info(
+        "[局前BP推荐 %.1fs] %s => %s",
+        advice.duration_sec,
+        advice.draft_summary,
+        rec_text,
+    )
+
+
+def _log_pregame_plan(plan: PreGamePlan, champion: str) -> None:
+    logger.info(
+        "[局前战术简报 %s %.1fs]\n"
+        "  身份定位: %s\n"
+        "  前期(0-14m): %s\n"
+        "  中期(14-25m): %s\n"
+        "  后期(25m+): %s\n"
+        "  团战打法: %s",
+        champion or "?",
+        plan.duration_sec,
+        plan.role_identity,
+        plan.early_game,
+        plan.mid_game,
+        plan.late_game,
+        plan.teamfight_plan,
+    )
+
+
 class LiveCoachRunner:
-    """Background orchestrator: polls Live API, captures minimap, queries local agy, pushes to overlay."""
+    """Background orchestrator: handles LCU pre-game BP/plan + Live API in-game macro loop."""
 
     def __init__(self, cfg: AppConfig, overlay: ClickThroughOverlay) -> None:
         self._cfg = cfg
@@ -60,10 +101,15 @@ class LiveCoachRunner:
         self._stop_event = threading.Event()
         self._manual_event = threading.Event()
         self._collector = LiveClientCollector(cfg.live_api, cfg.trigger)
+        self._lcu = LcuClient(cfg.pregame)
         self._trigger = EventTrigger(cfg.trigger)
         self._capturer = MinimapCapturer(cfg.display, cfg.minimap, cfg.agy.frames_dir)
+        self._pregame_advisor = AgyPreGameAdvisor(cfg.agy, cwd=cfg.root_dir)
         self._session = AgyCoachSession(cfg.agy, cwd=cfg.root_dir)
         self._hotkey_listener: keyboard.Listener | None = None
+        self._last_pick_fp = ""
+        self._last_plan_fp = ""
+        self._last_pick_ts = 0.0
 
     def start_background(self) -> threading.Thread:
         self._start_hotkey_listener()
@@ -80,6 +126,7 @@ class LiveCoachRunner:
                 pass
         self._session.close()
         self._collector.close()
+        self._lcu.close()
         self._overlay.stop()
 
     def _start_hotkey_listener(self) -> None:
@@ -100,13 +147,99 @@ class LiveCoachRunner:
         except Exception as exc:
             logger.warning("Could not start hotkey listener: %s", exc)
 
+    def _handle_pregame(self, manual_now: bool) -> None:
+        draft = self._lcu.fetch_champ_select()
+        if draft is None:
+            phase = self._lcu.get_gameflow_phase()
+            if phase in {"None", "Lobby", "Matchmaking", "ReadyCheck"}:
+                self._last_pick_fp = ""
+                self._last_plan_fp = ""
+            return
+
+        # Stage 1: Before locking in -> Hero Recommendation
+        if not draft.my_pick_completed:
+            fp = draft.pick_fingerprint()
+            now = time.monotonic()
+            has_context = bool(
+                draft.enemy_slots
+                and any(s.champion for s in draft.enemy_slots)
+                or any(s.champion or s.intent for s in draft.ally_slots)
+                or draft.ally_bans
+                or draft.enemy_bans
+            )
+            should_recommend = manual_now or (
+                fp != self._last_pick_fp
+                and (now - self._last_pick_ts) >= 8.0
+                and (draft.my_pick_in_progress or (self._last_pick_fp == "" and has_context))
+            )
+            if should_recommend:
+                self._last_pick_fp = fp
+                self._last_pick_ts = now
+                self._overlay.show_status("正在结合当前 BP 阵容推荐英雄...", duration_sec=12.0)
+                try:
+                    advice = self._pregame_advisor.recommend_champions(draft)
+                except AgyAuthError as exc:
+                    logger.error("%s", exc)
+                    self._overlay.show_status(str(exc), duration_sec=10.0)
+                    return
+                except Exception as exc:
+                    logger.exception("Pre-game hero recommendation failed: %s", exc)
+                    return
+
+                if advice.raw_error:
+                    logger.warning("Pre-game recommendation error: %s", advice.raw_error)
+                    if manual_now:
+                        self._overlay.show_status("BP 推荐超时或失败，可按 F8 重试", duration_sec=5.0)
+                    return
+
+                _log_champ_picks(advice)
+                if advice.recommendations:
+                    self._overlay.show_champ_picks(advice)
+            return
+
+        # Stage 2: Finalized (or locked + manual F8) -> Full Tactical Briefing
+        if draft.is_finalized or manual_now:
+            final_fp = draft.final_fingerprint()
+            if manual_now or final_fp != self._last_plan_fp:
+                self._last_plan_fp = final_fp
+                self._overlay.show_status(
+                    f"已锁定 {draft.my_champion}，正在生成本局身份定位、分阶段策略与团战打法...",
+                    duration_sec=15.0,
+                )
+                try:
+                    plan = self._pregame_advisor.generate_plan_from_draft(draft)
+                except AgyAuthError as exc:
+                    logger.error("%s", exc)
+                    self._overlay.show_status(str(exc), duration_sec=10.0)
+                    return
+                except Exception as exc:
+                    logger.exception("Pre-game tactical plan failed: %s", exc)
+                    return
+
+                if plan.raw_error:
+                    logger.warning("Pre-game plan error: %s", plan.raw_error)
+                    if manual_now:
+                        self._overlay.show_status("局前战术生成失败，可按 F8 重试", duration_sec=5.0)
+                    return
+
+                _log_pregame_plan(plan, draft.my_champion)
+                self._session.set_pregame_plan(plan)
+                self._overlay.show_pregame_plan(plan, champion=draft.my_champion)
+
     def _run_loop(self) -> None:
         in_game = False
         missed_polls = 0
-        logger.info("Waiting for League of Legends match on %s ...", self._cfg.live_api.url)
-        self._overlay.show_status("LoL 宏观教练已就绪，等待进入对局...", duration_sec=5.0)
+        logger.info(
+            "Waiting for LoL Champ Select (LCU) or live match (%s) ...",
+            self._cfg.live_api.url,
+        )
+        self._overlay.show_status("LoL 宏观教练已就绪，监听选人阶段与对局中...", duration_sec=5.0)
 
         while not self._stop_event.is_set():
+            manual_now = self._manual_event.is_set()
+            if manual_now:
+                self._manual_event.clear()
+
             snap = self._collector.fetch()
             if snap is None:
                 if in_game:
@@ -115,11 +248,17 @@ class LiveCoachRunner:
                         logger.info("Match ended or client closed. Resetting session.")
                         in_game = False
                         missed_polls = 0
+                        self._last_pick_fp = ""
+                        self._last_plan_fp = ""
                         self._trigger.reset()
                         self._capturer.reset()
-                        self._session.reset_match()
+                        self._session.reset_match(keep_pregame_plan=False)
                         self._overlay.hide()
-                self._stop_event.wait(2.0 if not in_game else 1.0)
+                    self._stop_event.wait(1.0)
+                else:
+                    if self._cfg.pregame.enabled:
+                        self._handle_pregame(manual_now=manual_now)
+                    self._stop_event.wait(self._cfg.pregame.poll_interval_sec)
                 continue
 
             missed_polls = 0
@@ -127,43 +266,66 @@ class LiveCoachRunner:
                 in_game = True
                 self._trigger.reset()
                 self._capturer.reset()
-                self._session.reset_match()
+                # Preserve pre-game tactical plan generated during Champ Select!
+                self._session.reset_match(keep_pregame_plan=True)
                 logger.info(
-                    "Match detected: %s (%s, %s)",
+                    "Match detected: %s (%s, %s, pregame_plan=%s)",
                     snap.active_champion,
                     snap.active_position or "?",
                     snap.game_mode,
+                    self._session.has_pregame_plan(),
                 )
-                self._overlay.show_status(
-                    f"已接入对局：{snap.active_champion} · 开局后自动分析",
-                    duration_sec=5.0,
-                )
+                if not self._session.has_pregame_plan():
+                    self._overlay.show_status(
+                        f"已接入对局：{snap.active_champion} · 开局自动生成战术简报",
+                        duration_sec=5.0,
+                    )
 
             if snap.game_ended:
                 logger.info("GameEnd event received. Closing agy session.")
                 in_game = False
+                self._last_pick_fp = ""
+                self._last_plan_fp = ""
                 self._trigger.reset()
                 self._capturer.reset()
-                self._session.reset_match()
+                self._session.reset_match(keep_pregame_plan=False)
                 self._overlay.hide()
                 self._stop_event.wait(3.0)
                 continue
 
-            # Sample background minimap frame so we can build a prev-vs-now pair on trigger
             self._capturer.sample_background_frame()
-
-            manual_now = self._manual_event.is_set()
-            if manual_now:
-                self._manual_event.clear()
 
             decision_trigger = self._trigger.evaluate(snap, manual_requested=manual_now)
             if decision_trigger.should_analyze:
                 game_time_str = format_game_time(snap.game_time)
-                logger.info(
-                    "[%s] Triggered: %s",
-                    game_time_str,
-                    decision_trigger.reason,
-                )
+                logger.info("[%s] Triggered: %s", game_time_str, decision_trigger.reason)
+
+                # Fallback: if coach launched after Champ Select, generate full tactical briefing once at 0:15
+                if (
+                    decision_trigger.is_opening
+                    and self._cfg.pregame.fallback_briefing_in_game
+                    and not self._session.has_pregame_plan()
+                ):
+                    try:
+                        plan = self._pregame_advisor.generate_plan_from_live(snap)
+                        if not plan.raw_error and plan.role_identity:
+                            _log_pregame_plan(plan, snap.active_champion)
+                            self._session.set_pregame_plan(plan)
+                            self._overlay.show_pregame_plan(
+                                plan,
+                                champion=snap.active_champion,
+                                duration_sec=32.0,
+                            )
+                            self._stop_event.wait(self._cfg.trigger.poll_interval_sec)
+                            continue
+                    except AgyAuthError as exc:
+                        logger.error("%s", exc)
+                        self._overlay.show_status(str(exc), duration_sec=10.0)
+                        self._stop_event.wait(10.0)
+                        continue
+                    except Exception as exc:
+                        logger.warning("Fallback opening briefing failed: %s", exc)
+
                 if decision_trigger.is_manual and self._cfg.overlay.show_manual_thinking:
                     self._overlay.show_status("正在结合小地图分析局势...", duration_sec=8.0)
 
@@ -208,6 +370,72 @@ class LiveCoachRunner:
                     self._overlay.show_decision(coach_decision, game_time_str)
 
             self._stop_event.wait(self._cfg.trigger.poll_interval_sec)
+
+
+def _sample_mock_champ_select(finalized: bool = False) -> ChampSelectSnapshot:
+    champ_map = {
+        266: "亚托克斯",
+        234: "佛耶戈",
+        103: "阿狸",
+        145: "卡莎",
+        111: "诺提勒斯",
+        58: "雷克顿",
+        64: "李青",
+        61: "奥莉安娜",
+        222: "金克丝",
+        412: "锤石",
+        134: "辛德拉",
+        517: "塞拉斯",
+        7: "乐芙兰",
+        157: "亚索",
+    }
+    raw: dict[str, Any] = {
+        "localPlayerCellId": 2,
+        "timer": {"phase": "FINALIZATION" if finalized else "BAN_PICK"},
+        "bans": {"myTeamBans": [157, 7], "theirTeamBans": [517]},
+        "myTeam": [
+            {"cellId": 0, "assignedPosition": "top", "championId": 266, "championPickIntent": 0},
+            {"cellId": 1, "assignedPosition": "jungle", "championId": 234, "championPickIntent": 0},
+            {
+                "cellId": 2,
+                "assignedPosition": "middle",
+                "championId": 103 if finalized else 0,
+                "championPickIntent": 103,
+            },
+            {"cellId": 3, "assignedPosition": "bottom", "championId": 145 if finalized else 0, "championPickIntent": 145},
+            {"cellId": 4, "assignedPosition": "utility", "championId": 111, "championPickIntent": 0},
+        ],
+        "theirTeam": [
+            {"cellId": 5, "assignedPosition": "top", "championId": 58, "championPickIntent": 0},
+            {"cellId": 6, "assignedPosition": "jungle", "championId": 64, "championPickIntent": 0},
+            {"cellId": 7, "assignedPosition": "middle", "championId": 61, "championPickIntent": 0},
+            {"cellId": 8, "assignedPosition": "bottom", "championId": 222 if finalized else 0, "championPickIntent": 0},
+            {"cellId": 9, "assignedPosition": "utility", "championId": 412 if finalized else 0, "championPickIntent": 0},
+        ],
+        "actions": [
+            [
+                {"type": "pick", "actorCellId": 0, "championId": 266, "completed": True, "isInProgress": False},
+                {"type": "pick", "actorCellId": 1, "championId": 234, "completed": True, "isInProgress": False},
+                {"type": "pick", "actorCellId": 4, "championId": 111, "completed": True, "isInProgress": False},
+                {"type": "pick", "actorCellId": 5, "championId": 58, "completed": True, "isInProgress": False},
+                {"type": "pick", "actorCellId": 6, "championId": 64, "completed": True, "isInProgress": False},
+                {"type": "pick", "actorCellId": 7, "championId": 61, "completed": True, "isInProgress": False},
+                {
+                    "type": "pick",
+                    "actorCellId": 2,
+                    "championId": 103 if finalized else 0,
+                    "completed": finalized,
+                    "isInProgress": not finalized,
+                },
+            ]
+        ],
+    }
+    return parse_champ_select_session(
+        raw_session=raw,
+        champ_map=champ_map,
+        preferred_pool=["阿狸", "辛德拉", "奥莉安娜", "岩雀"],
+        mastery_pool=["阿狸", "辛德拉", "维克托"],
+    )
 
 
 def _sample_mock_raw_game_data() -> dict[str, Any]:
@@ -387,52 +615,132 @@ def _cmd_preview_overlay(cfg: AppConfig, seconds: float) -> int:
     overlay = ClickThroughOverlay(cfg.overlay)
 
     def _feed_samples() -> None:
-        samples = [
-            (
-                CoachDecision(
-                    should_notify=True,
-                    urgency="high",
-                    direction="中线推完立刻抢小龙河道视野，别去上路",
-                    reason="小龙40秒刷新，敌方打野上路露头且敌辅助阵亡",
-                    next_objective="小龙 0:40",
-                    duration_sec=2.1,
-                ),
-                "12:20",
+        step = max(3.5, seconds / 3.0)
+        overlay.show_champ_picks(
+            ChampPickAdvice(
+                draft_summary="我方已有剑魔+佛耶戈+泰坦，缺稳定AP先手与游走节奏",
+                recommendations=[
+                    ChampRecommendation("阿狸", "配泰坦/佛耶戈秒人极强，打发条有推线游走权"),
+                    ChampRecommendation("辛德拉", "补足高爆发AP，中后期稳定先手压制金克丝"),
+                    ChampRecommendation("岩雀", "完美封锁盲僧鳄鱼突进，半图支援打小龙"),
+                ],
+                duration_sec=2.3,
             ),
-            (
-                CoachDecision(
-                    should_notify=True,
-                    urgency="medium",
-                    direction="先回城补真眼和法穿鞋，再接中路兵线",
-                    reason="身上已有1150金币，大件刚成型先转化战力",
-                    next_objective="回城整补",
-                    duration_sec=1.8,
-                ),
-                "13:05",
+            duration_sec=step,
+        )
+        time.sleep(step)
+
+        overlay.show_pregame_plan(
+            PreGamePlan(
+                role_identity="中期节奏发动机与二次抓单手（配合泰坦/佛耶戈控图）",
+                early_game="抢2级线权压发条，6级后优先帮佛耶戈控第一波巢虫与河道蟹",
+                mid_game="下路换线后转边线单带，利用大招机动性先推线再靠中控二三条小龙",
+                late_game="围绕大龙区做绕后视野，先手魅惑逼金克丝闪现或直接秒C",
+                teamfight_plan="等泰坦/剑魔吃掉第一波发条大招后再侧翼进场，盯紧金克丝与发条，防盲僧R踢回",
+                compact_memory="中期节奏抓单核，抢线帮打野控资源，团战侧翼盯金克丝。",
+                duration_sec=2.9,
             ),
-            (
-                CoachDecision(
-                    should_notify=True,
-                    urgency="low",
-                    direction="稳住中线防敌方中野联动，等己方上单TP",
-                    reason="当前无大资源，敌方中路有TP不要过深压线",
-                    next_objective="发育过渡",
-                    duration_sec=1.6,
-                ),
-                "14:10",
+            champion="阿狸",
+            duration_sec=step,
+        )
+        time.sleep(step)
+
+        overlay.show_decision(
+            CoachDecision(
+                should_notify=True,
+                urgency="high",
+                direction="中线推完立刻抢小龙河道视野，别去上路",
+                reason="小龙40秒刷新，敌方打野上路露头且敌辅助阵亡",
+                next_objective="小龙 0:40",
+                duration_sec=2.1,
             ),
-        ]
-        per_sample = max(2.5, seconds / len(samples))
-        for dec, t_str in samples:
-            overlay.show_decision(dec, t_str)
-            time.sleep(per_sample)
+            "12:20",
+        )
+        time.sleep(step)
         overlay.stop()
 
     print(
-        f"正在屏幕坐标 ({cfg.overlay.x}, {cfg.overlay.y}) 预览鼠标穿透文字条（持续 {seconds:.0f}s）..."
+        f"正在屏幕坐标 ({cfg.overlay.x}, {cfg.overlay.y}) 依次预览「BP推荐 -> 局前战术 -> 局中文字条」（约 {seconds:.0f}s）..."
     )
     threading.Thread(target=_feed_samples, daemon=True).start()
     overlay.run_mainloop()
+    return 0
+
+
+def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: bool) -> int:
+    advisor = AgyPreGameAdvisor(cfg.agy, cwd=cfg.root_dir)
+    pick_advice: ChampPickAdvice | None = None
+    plan: PreGamePlan | None = None
+
+    if stage in {"pick", "both"}:
+        draft_pick = _sample_mock_champ_select(finalized=False)
+        if use_agy:
+            try:
+                pick_advice = advisor.recommend_champions(draft_pick)
+            except AgyAuthError as exc:
+                print(f"[错误] {exc}", file=sys.stderr)
+                return 2
+            if pick_advice.raw_error:
+                print(f"[agy BP推荐错误] {pick_advice.raw_error}", file=sys.stderr)
+                return 1
+        else:
+            pick_advice = ChampPickAdvice(
+                draft_summary="我方缺稳定AP输出与先手跟进，敌方中野前期偏强势",
+                recommendations=[
+                    ChampRecommendation("阿狸", "配泰坦佛耶戈抓单强，6级防盲僧抓人很稳"),
+                    ChampRecommendation("辛德拉", "高爆发AP补足伤害，中后期压制敌方后排"),
+                    ChampRecommendation("岩雀", "E技能天克盲僧鳄鱼突进，大招控龙极强"),
+                ],
+            )
+        print(f"=== 局前 BP 推荐（{pick_advice.duration_sec:.1f}s）===")
+        print(f"阵容缺口：{pick_advice.draft_summary}")
+        for idx, rec in enumerate(pick_advice.recommendations, 1):
+            print(f"  {idx}. {rec.champion} — {rec.reason}")
+
+    if stage in {"plan", "both"}:
+        draft_final = _sample_mock_champ_select(finalized=True)
+        if use_agy:
+            try:
+                plan = advisor.generate_plan_from_draft(draft_final)
+            except AgyAuthError as exc:
+                print(f"[错误] {exc}", file=sys.stderr)
+                return 2
+            if plan.raw_error:
+                print(f"[agy 局前战术错误] {plan.raw_error}", file=sys.stderr)
+                return 1
+        else:
+            plan = PreGamePlan(
+                role_identity="中期节奏发动机与侧翼抓单核心（配合佛耶戈+泰坦联动）",
+                early_game="抢中路线权压发条，6级后游走上下帮打野控巢虫与第一条小龙",
+                mid_game="换线后推边线转中路先手抓单，帮辅助抢二三条小龙河道视野",
+                late_game="围绕大龙做侧翼视野，逼团前先手魅惑消耗或秒掉敌方无位移双C",
+                teamfight_plan="等泰坦/剑魔先手吸收发条大招后再R进场，优先集火金克丝/发条，留R防盲僧踢回",
+                compact_memory="阿狸中期节奏抓单核，抢线控资源，团战等前排吃控后侧翼秒双C。",
+            )
+        print(f"\n=== 局前战术简报（{draft_final.my_champion} · {plan.duration_sec:.1f}s）===")
+        print(f"身份定位：{plan.role_identity}")
+        print(f"前期(0-14m)：{plan.early_game}")
+        print(f"中期(14-25m)：{plan.mid_game}")
+        print(f"后期(25m+)：{plan.late_game}")
+        print(f"团战打法：{plan.teamfight_plan}")
+
+    if not use_agy:
+        print("\n（离线模式未调用真实 agy；加 `--use-agy` 可通过 127.0.0.1:7890 代理实测本地 agy CLI）")
+
+    if show_overlay and (pick_advice or plan):
+        overlay = ClickThroughOverlay(cfg.overlay)
+
+        def _show() -> None:
+            if pick_advice:
+                overlay.show_champ_picks(pick_advice, duration_sec=5.5)
+                time.sleep(5.5)
+            if plan:
+                overlay.show_pregame_plan(plan, champion="阿狸", duration_sec=7.0)
+                time.sleep(7.0)
+            overlay.stop()
+
+        threading.Thread(target=_show, daemon=True).start()
+        overlay.run_mainloop()
     return 0
 
 
@@ -469,7 +777,7 @@ def _cmd_mock(cfg: AppConfig, use_agy: bool, show_overlay: bool) -> int:
             next_objective="小龙 0:40",
             duration_sec=0.0,
         )
-        print("（离线模式未调用真实 agy；加 `--use-agy` 可端到端实测本地 agy CLI）")
+        print("（离线模式未调用真实 agy；加 `--use-agy` 可通过 127.0.0.1:7890 代理端到端实测本地 agy CLI）")
 
     print(
         f"决策输出 => notify={decision.should_notify}, urgency={decision.urgency}, "
@@ -492,21 +800,31 @@ def _cmd_mock(cfg: AppConfig, use_agy: bool, show_overlay: bool) -> int:
 def cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lol-coach",
-        description="Real-time LoL macro coach using Live Client API + minimap VLM via local agy CLI.",
+        description="Real-time LoL macro coach using LCU + Live Client API + minimap VLM via local agy CLI.",
     )
     parser.add_argument("--config", type=Path, default=None, help="Path to settings.toml")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
 
     sub = parser.add_subparsers(dest="command")
-    sub.add_parser("run", help="Run live coach with click-through overlay (default)")
+    sub.add_parser("run", help="Run live coach (pre-game BP/plan + in-game macro bar)")
     sub.add_parser("calibrate", help="Capture 1680x1050 screen with red minimap crop box")
 
-    p_prev = sub.add_parser("preview-overlay", help="Preview the click-through overlay text bar")
-    p_prev.add_argument("--seconds", type=float, default=10.0, help="Preview duration in seconds")
+    p_prev = sub.add_parser("preview-overlay", help="Preview pre-game cards & in-game overlay bar")
+    p_prev.add_argument("--seconds", type=float, default=14.0, help="Total preview duration in seconds")
 
     p_mock = sub.add_parser("mock", help="Run an offline mid-game mock scenario")
     p_mock.add_argument("--use-agy", action="store_true", help="Call local agy CLI for real inference")
     p_mock.add_argument("--no-overlay", action="store_true", help="Skip overlay popup in mock mode")
+
+    p_pre = sub.add_parser("mock-pregame", help="Run offline pre-game BP recommendation & tactical briefing")
+    p_pre.add_argument(
+        "--stage",
+        choices=["pick", "plan", "both"],
+        default="both",
+        help="Which pre-game stage to simulate",
+    )
+    p_pre.add_argument("--use-agy", action="store_true", help="Call local agy CLI for real inference")
+    p_pre.add_argument("--no-overlay", action="store_true", help="Skip overlay popup in mock mode")
 
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
@@ -521,6 +839,13 @@ def cli(argv: list[str] | None = None) -> int:
         return _cmd_preview_overlay(cfg, seconds=args.seconds)
     if cmd == "mock":
         return _cmd_mock(cfg, use_agy=args.use_agy, show_overlay=not args.no_overlay)
+    if cmd == "mock-pregame":
+        return _cmd_mock_pregame(
+            cfg,
+            stage=args.stage,
+            use_agy=args.use_agy,
+            show_overlay=not args.no_overlay,
+        )
     return 1
 
 

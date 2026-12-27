@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
+import os
 from pathlib import Path
 import queue
 import re
@@ -14,6 +15,7 @@ from typing import Any
 
 from lol_coach.collector import GameSnapshot
 from lol_coach.config import AgyConfig
+from lol_coach.lcu_client import ChampSelectSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -29,8 +31,224 @@ class CoachDecision:
     raw_error: str = ""
 
 
+@dataclass(slots=True)
+class ChampRecommendation:
+    champion: str
+    reason: str
+
+
+@dataclass(slots=True)
+class ChampPickAdvice:
+    draft_summary: str
+    recommendations: list[ChampRecommendation] = field(default_factory=list)
+    duration_sec: float = 0.0
+    raw_error: str = ""
+
+
+@dataclass(slots=True)
+class PreGamePlan:
+    role_identity: str
+    early_game: str
+    mid_game: str
+    late_game: str
+    teamfight_plan: str
+    compact_memory: str
+    duration_sec: float = 0.0
+    raw_error: str = ""
+
+
 class AgyAuthError(RuntimeError):
     """Raised when local agy CLI is not logged in."""
+
+
+def build_agy_env(cfg: AgyConfig) -> dict[str, str]:
+    """Construct subprocess environment with configured HTTP/HTTPS proxy."""
+    env = os.environ.copy()
+    if cfg.http_proxy:
+        env["HTTP_PROXY"] = cfg.http_proxy
+        env["http_proxy"] = cfg.http_proxy
+    if cfg.https_proxy:
+        env["HTTPS_PROXY"] = cfg.https_proxy
+        env["https_proxy"] = cfg.https_proxy
+    return env
+
+
+def _resolve_agy_exe(cfg: AgyConfig) -> str:
+    exe = shutil.which(cfg.executable)
+    if not exe:
+        raise FileNotFoundError(
+            f"找不到 `{cfg.executable}` 可执行文件，请确认已安装 Antigravity CLI 并在 PATH 中。"
+        )
+    return exe
+
+
+def _run_oneshot_json(
+    cfg: AgyConfig,
+    cwd: Path,
+    prompt: str,
+    schema_path: Path,
+    timeout_sec: float,
+) -> tuple[dict[str, Any], float, str]:
+    """Run one-shot `agy -p --output-format json --json-schema ...` with proxy env."""
+    exe = _resolve_agy_exe(cfg)
+    model = cfg.opening_model.strip() or cfg.model
+    cmd = [
+        exe,
+        "-p",
+        prompt,
+        "--output-format",
+        "json",
+        "--model",
+        model,
+        "--json-schema",
+        str(schema_path.resolve()),
+        "--disable-slash-commands",
+    ]
+    if cfg.dangerously_skip_permissions:
+        cmd.append("--dangerously-skip-permissions")
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=build_agy_env(cfg),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            creationflags=creationflags,
+        )
+    except subprocess.TimeoutExpired:
+        return {}, time.monotonic() - t0, f"agy 局前分析超时({timeout_sec:.0f}s)"
+
+    elapsed = time.monotonic() - t0
+    stdout = proc.stdout.strip()
+    stderr = proc.stderr.strip()
+
+    envelope: dict[str, Any] = {}
+    if stdout:
+        try:
+            envelope = json.loads(stdout)
+        except json.JSONDecodeError:
+            envelope = _parse_json_fallback(stdout)
+
+    status = str(envelope.get("status", "SUCCESS" if proc.returncode == 0 else "ERROR"))
+    if status != "SUCCESS" or proc.returncode != 0:
+        err = str(envelope.get("error") or stderr or stdout or f"exit={proc.returncode}")
+        if "auth" in err.lower() or "sign in" in err.lower():
+            raise AgyAuthError("agy CLI 未登录，请先配置代理并在终端运行 `agy` 完成登录。")
+        return {}, elapsed, err
+
+    structured = envelope.get("structured_output")
+    if isinstance(structured, dict):
+        return structured, elapsed, ""
+    return _parse_json_fallback(str(envelope.get("response", ""))), elapsed, ""
+
+
+class AgyPreGameAdvisor:
+    """Runs pre-game hero recommendations and full tactical briefings via local agy CLI."""
+
+    def __init__(self, cfg: AgyConfig, cwd: Path) -> None:
+        self._cfg = cfg
+        self._cwd = cwd
+
+    def recommend_champions(self, draft: ChampSelectSnapshot) -> ChampPickAdvice:
+        draft_json = json.dumps(draft.to_compact_dict(), ensure_ascii=False)
+        prompt = (
+            "你是英雄联盟高分段 BP 教练。请根据当前选人阶段双方已选/预选/禁用英雄，以及玩家分路与常用英雄池，"
+            "推荐 2~3 个当前最适合选用的英雄。\n"
+            "要求：\n"
+            "1. 优先从玩家的 preferred_pool / mastery_pool 中挑选契合阵容的英雄；若池子为空或全被针对/禁用，再推荐版本万金油。\n"
+            "2. 严禁推荐已被禁用（bans）或已被双方选走的英雄。\n"
+            "3. 综合考虑：补足伤害类型（AP/AD）、开团/前排/保护缺口、对线克制关系。\n"
+            "4. 所有字段必须用简短中文，方便玩家在倒计时内一眼看完。\n"
+            f"【当前选人JSON】{draft_json}"
+        )
+        data, elapsed, err = _run_oneshot_json(
+            cfg=self._cfg,
+            cwd=self._cwd,
+            prompt=prompt,
+            schema_path=self._cfg.champ_pick_schema_path,
+            timeout_sec=self._cfg.pregame_timeout_sec,
+        )
+        if err:
+            return ChampPickAdvice(draft_summary="", recommendations=[], duration_sec=elapsed, raw_error=err)
+
+        recs = [
+            ChampRecommendation(
+                champion=str(item.get("champion", "")).strip(),
+                reason=str(item.get("reason", "")).strip(),
+            )
+            for item in data.get("recommendations", [])
+            if isinstance(item, dict) and item.get("champion")
+        ]
+        return ChampPickAdvice(
+            draft_summary=str(data.get("draft_summary", "")).strip(),
+            recommendations=recs[:3],
+            duration_sec=elapsed,
+        )
+
+    def generate_plan_from_draft(self, draft: ChampSelectSnapshot) -> PreGamePlan:
+        draft_json = json.dumps(draft.to_compact_dict(), ensure_ascii=False)
+        return self._generate_plan_from_payload(draft_json, source_label="选人定阵阶段")
+
+    def generate_plan_from_live(self, snapshot: GameSnapshot) -> PreGamePlan:
+        payload = json.dumps(
+            {
+                "side": "蓝方(左下)" if snapshot.active_team == "ORDER" else "红方(右上)",
+                "my_position": snapshot.active_position or "未知",
+                "my_champion": snapshot.active_champion,
+                "allies": [f"{p.position or '?'}:{p.champion}" for p in snapshot.allies],
+                "enemies": [f"{p.position or '?'}:{p.champion}" for p in snapshot.enemies],
+            },
+            ensure_ascii=False,
+        )
+        return self._generate_plan_from_payload(payload, source_label="开局阵容阶段")
+
+    def _generate_plan_from_payload(self, lineup_json: str, source_label: str) -> PreGamePlan:
+        prompt = (
+            f"你是王者段位英雄联盟战术教练。现在处于【{source_label}】，请基于双方 10 人完整阵容，"
+            "为玩家生成一份结构化、可直接照做的本局战术简报：\n"
+            "1. role_identity：明确玩家在这套 10 人阵容里的核心身份定位（如主C/副C/开团先手/边线单带/保排反手）。\n"
+            "2. early_game（0-14分钟）：对线权、兵线处理、巢虫/第一条小龙与打野联动思路。\n"
+            "3. mid_game（14-25分钟）：转线归属（中路/边路）、控视野与二三条小龙/先锋节奏。\n"
+            "4. late_game（25分钟后）：大龙/远古龙博弈与最终赢游戏条件。\n"
+            "5. teamfight_plan：团战站位、进场时机、优先集火或保护对象、最需防备的敌方关键技能。\n"
+            "6. compact_memory：压缩成 1~2 句话供局中实时 AI 继承记忆。\n"
+            "所有内容必须紧扣具体英雄互动，极度精炼、不说套话。\n"
+            f"【双方阵容JSON】{lineup_json}"
+        )
+        data, elapsed, err = _run_oneshot_json(
+            cfg=self._cfg,
+            cwd=self._cwd,
+            prompt=prompt,
+            schema_path=self._cfg.pregame_plan_schema_path,
+            timeout_sec=self._cfg.pregame_timeout_sec,
+        )
+        if err:
+            return PreGamePlan(
+                role_identity="",
+                early_game="",
+                mid_game="",
+                late_game="",
+                teamfight_plan="",
+                compact_memory="",
+                duration_sec=elapsed,
+                raw_error=err,
+            )
+
+        return PreGamePlan(
+            role_identity=str(data.get("role_identity", "")).strip(),
+            early_game=str(data.get("early_game", "")).strip(),
+            mid_game=str(data.get("mid_game", "")).strip(),
+            late_game=str(data.get("late_game", "")).strip(),
+            teamfight_plan=str(data.get("teamfight_plan", "")).strip(),
+            compact_memory=str(data.get("compact_memory", "")).strip(),
+            duration_sec=elapsed,
+        )
 
 
 class AgyCoachSession:
@@ -44,18 +262,28 @@ class AgyCoachSession:
         self._stderr_tail: list[str] = []
         self._turns_in_session = 0
         self._opening_plan = ""
+        self._pregame_plan: PreGamePlan | None = None
         self._last_direction = ""
         self._lock = threading.Lock()
+
+    def set_pregame_plan(self, plan: PreGamePlan) -> None:
+        """Attach pre-game tactical briefing so the in-game coach inherits it automatically."""
+        with self._lock:
+            self._pregame_plan = plan
+            if plan.compact_memory:
+                self._opening_plan = plan.compact_memory
+            elif plan.role_identity:
+                self._opening_plan = f"定位:{plan.role_identity} | 团战:{plan.teamfight_plan}"
+
+    def has_pregame_plan(self) -> bool:
+        with self._lock:
+            return self._pregame_plan is not None and bool(self._pregame_plan.role_identity)
 
     def start(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
             return
 
-        exe = shutil.which(self._cfg.executable)
-        if not exe:
-            raise FileNotFoundError(
-                f"找不到 `{self._cfg.executable}` 可执行文件，请确认已安装 Antigravity CLI 并在 PATH 中。"
-            )
+        exe = _resolve_agy_exe(self._cfg)
 
         self._cfg.frames_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
@@ -80,13 +308,12 @@ class AgyCoachSession:
         self._stderr_tail.clear()
         self._turns_in_session = 0
 
-        creationflags = 0
-        if hasattr(subprocess, "CREATE_NO_WINDOW"):
-            creationflags = subprocess.CREATE_NO_WINDOW
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
         self._proc = subprocess.Popen(
             cmd,
             cwd=str(self._cwd),
+            env=build_agy_env(self._cfg),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -115,9 +342,11 @@ class AgyCoachSession:
         except subprocess.TimeoutExpired:
             proc.kill()
 
-    def reset_match(self) -> None:
+    def reset_match(self, keep_pregame_plan: bool = False) -> None:
         with self._lock:
-            self._opening_plan = ""
+            if not keep_pregame_plan:
+                self._opening_plan = ""
+                self._pregame_plan = None
             self._last_direction = ""
             self.close()
 
@@ -152,7 +381,7 @@ class AgyCoachSession:
             if status != "SUCCESS":
                 err = str(result_payload.get("error") or "\n".join(self._stderr_tail[-5:]))
                 if "auth" in err.lower() or "sign in" in err.lower():
-                    raise AgyAuthError("agy CLI 未登录，请先在终端运行 `agy` 完成登录。")
+                    raise AgyAuthError("agy CLI 未登录，请先配置代理并在终端运行 `agy` 完成登录。")
                 return CoachDecision(
                     should_notify=False,
                     urgency="low",
@@ -176,7 +405,7 @@ class AgyCoachSession:
                 duration_sec=elapsed,
             )
 
-            if is_opening and decision.direction:
+            if is_opening and decision.direction and not self._opening_plan:
                 self._opening_plan = f"{decision.direction}（{decision.reason}）"
             if decision.should_notify and decision.direction:
                 self._last_direction = decision.direction
@@ -209,13 +438,23 @@ class AgyCoachSession:
                 "4. 若当前局势平稳、与上条建议大方向一致且非玩家手动询问，设置 should_notify=false。\n"
                 "5. 严禁编造小地图和战况数据里没有的信息。"
             )
-            if self._opening_plan:
+            if self._pregame_plan is not None and self._pregame_plan.role_identity:
+                p = self._pregame_plan
+                lines.append(
+                    "【本局局前既定战术】\n"
+                    f"- 身份定位：{p.role_identity}\n"
+                    f"- 前期(0-14m)：{p.early_game}\n"
+                    f"- 中期(14-25m)：{p.mid_game}\n"
+                    f"- 后期(25m+)：{p.late_game}\n"
+                    f"- 团战打法：{p.teamfight_plan}"
+                )
+            elif self._opening_plan:
                 lines.append(f"【本局前期既定思路】{self._opening_plan}")
             if self._last_direction:
                 lines.append(f"【上一条已提示方向】{self._last_direction}")
 
         if is_opening:
-            lines.append("【阶段】开局阵容分析：请总结我方当前最核心的赢游戏大方向（发力期、核心资源或分推/打团倾向），设为 should_notify=true。")
+            lines.append("【阶段】开局初始化：结合局前定位与开局站位，给出前 3 分钟第一波最关键的对线/河道执行方向，设为 should_notify=true。")
         elif is_manual:
             lines.append("【阶段】玩家手动热键询问：必须给出当前最该立刻执行的大方向，设为 should_notify=true。")
 
@@ -232,7 +471,6 @@ class AgyCoachSession:
         if proc is None or proc.stdin is None or proc.poll() is not None:
             raise RuntimeError("agy 进程未启动或已退出。")
 
-        # Drain any stale events left over from a previous timed-out turn
         while not self._events_q.empty():
             try:
                 self._events_q.get_nowait()

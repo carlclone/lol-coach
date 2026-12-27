@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import tomllib
 
@@ -31,6 +31,7 @@ class OverlayConfig:
     width: int = 680
     alpha: float = 0.88
     display_seconds: float = 25.0
+    pregame_display_seconds: float = 75.0
     font_family: str = "Microsoft YaHei UI"
     show_manual_thinking: bool = True
 
@@ -38,13 +39,27 @@ class OverlayConfig:
 @dataclass(slots=True)
 class AgyConfig:
     executable: str = "agy"
+    http_proxy: str = "http://127.0.0.1:7890"
+    https_proxy: str = "http://127.0.0.1:7890"
     model: str = "gemini-helium-low"
     opening_model: str = ""
     timeout_sec: float = 30.0
+    pregame_timeout_sec: float = 45.0
     max_turns_per_session: int = 18
     frames_dir: Path = Path("runtime/frames")
     schema_path: Path = Path("config/decision_schema.json")
+    champ_pick_schema_path: Path = Path("config/champ_pick_schema.json")
+    pregame_plan_schema_path: Path = Path("config/pregame_plan_schema.json")
     dangerously_skip_permissions: bool = False
+
+
+@dataclass(slots=True)
+class PreGameConfig:
+    enabled: bool = True
+    poll_interval_sec: float = 2.0
+    lockfile_path: str = ""
+    preferred_champions: list[str] = field(default_factory=list)
+    fallback_briefing_in_game: bool = True
 
 
 @dataclass(slots=True)
@@ -76,8 +91,14 @@ class AppConfig:
     minimap: MinimapConfig
     overlay: OverlayConfig
     agy: AgyConfig
+    pregame: PreGameConfig
     trigger: TriggerConfig
     live_api: LiveApiConfig
+
+
+def _resolve_path(root_dir: Path, raw_path: str | Path) -> Path:
+    p = Path(raw_path)
+    return p if p.is_absolute() else (root_dir / p).resolve()
 
 
 def load_config(config_path: str | Path | None = None) -> AppConfig:
@@ -99,14 +120,23 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     overlay = OverlayConfig(**raw.get("overlay", {}))
 
     agy_raw = dict(raw.get("agy", {}))
-    frames_dir = Path(agy_raw.pop("frames_dir", "runtime/frames"))
-    schema_path = Path(agy_raw.pop("schema_path", "config/decision_schema.json"))
-    if not frames_dir.is_absolute():
-        frames_dir = (root_dir / frames_dir).resolve()
-    if not schema_path.is_absolute():
-        schema_path = (root_dir / schema_path).resolve()
-    agy = AgyConfig(frames_dir=frames_dir, schema_path=schema_path, **agy_raw)
+    frames_dir = _resolve_path(root_dir, agy_raw.pop("frames_dir", "runtime/frames"))
+    schema_path = _resolve_path(root_dir, agy_raw.pop("schema_path", "config/decision_schema.json"))
+    champ_pick_schema_path = _resolve_path(
+        root_dir, agy_raw.pop("champ_pick_schema_path", "config/champ_pick_schema.json")
+    )
+    pregame_plan_schema_path = _resolve_path(
+        root_dir, agy_raw.pop("pregame_plan_schema_path", "config/pregame_plan_schema.json")
+    )
+    agy = AgyConfig(
+        frames_dir=frames_dir,
+        schema_path=schema_path,
+        champ_pick_schema_path=champ_pick_schema_path,
+        pregame_plan_schema_path=pregame_plan_schema_path,
+        **agy_raw,
+    )
 
+    pregame = PreGameConfig(**raw.get("pregame", {}))
     trigger = TriggerConfig(**raw.get("trigger", {}))
     live_api = LiveApiConfig(**raw.get("live_api", {}))
 
@@ -116,6 +146,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         minimap=minimap,
         overlay=overlay,
         agy=agy,
+        pregame=pregame,
         trigger=trigger,
         live_api=live_api,
     )

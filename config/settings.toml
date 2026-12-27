@@ -29,23 +29,42 @@ y = 58
 width = 680
 alpha = 0.88
 display_seconds = 25.0
+# Pre-game card stays visible longer while reading draft / loading screen
+pregame_display_seconds = 75.0
 font_family = "Microsoft YaHei UI"
 # Show subtle "分析局势中..." status when you manually trigger with hotkey
 show_manual_thinking = true
 
 [agy]
 executable = "agy"
+# Local proxy injected into agy CLI subprocess environment
+http_proxy = "http://127.0.0.1:7890"
+https_proxy = "http://127.0.0.1:7890"
 # Fast model available on all plans; run `agy models` to inspect your account's options
 model = "gemini-helium-low"
-# Optional stronger model for 0:15 opening draft plan (leave empty to reuse `model`)
+# Optional stronger model for pre-game draft & tactical briefing (leave empty to reuse `model`)
 opening_model = ""
 timeout_sec = 30.0
+pregame_timeout_sec = 45.0
 # Rotate persistent stream-json session after N turns to prevent context bloat
 max_turns_per_session = 18
 frames_dir = "runtime/frames"
 schema_path = "config/decision_schema.json"
+champ_pick_schema_path = "config/champ_pick_schema.json"
+pregame_plan_schema_path = "config/pregame_plan_schema.json"
 # Keep false by default; workspace read_file is auto-allowed in headless mode
 dangerously_skip_permissions = false
+
+[pregame]
+enabled = true
+# Poll interval while waiting in LoL client / Champ Select
+poll_interval_sec = 2.0
+# Optional manual lockfile path if auto-discovery fails (leave empty for auto-detect)
+lockfile_path = ""
+# Optional preferred champion pool for hero recommendations (leave empty to use LCU mastery / meta)
+preferred_champions = []
+# Auto-generate full tactical briefing at 0:15 if coach was launched after Champ Select
+fallback_briefing_in_game = true
 
 [trigger]
 poll_interval_sec = 1.0

@@ -6,21 +6,35 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from lol_coach.agy_bridge import AgyCoachSession, _parse_json_fallback
+from lol_coach.agy_bridge import (
+    AgyCoachSession,
+    AgyPreGameAdvisor,
+    PreGamePlan,
+    _parse_json_fallback,
+    build_agy_env,
+)
 from lol_coach.collector import parse_all_game_data
 from lol_coach.config import AgyConfig, TriggerConfig, load_config
-from lol_coach.main import _sample_mock_raw_game_data
+from lol_coach.main import _sample_mock_champ_select, _sample_mock_raw_game_data
 from lol_coach.trigger import EventTrigger
 from lol_coach.vision import _stitch_pair, generate_mock_minimap
 
 
-def test_load_default_config_for_1680x1050() -> None:
+def test_load_default_config_for_1680x1050_and_proxy() -> None:
     cfg = load_config()
     assert cfg.display.width == 1680
     assert cfg.display.height == 1050
     assert cfg.overlay.x == 500
     assert cfg.overlay.width == 680
+    assert cfg.agy.http_proxy == "http://127.0.0.1:7890"
+    assert cfg.agy.https_proxy == "http://127.0.0.1:7890"
     assert cfg.agy.schema_path.exists()
+    assert cfg.agy.champ_pick_schema_path.exists()
+    assert cfg.agy.pregame_plan_schema_path.exists()
+
+    env = build_agy_env(cfg.agy)
+    assert env["HTTP_PROXY"] == "http://127.0.0.1:7890"
+    assert env["HTTPS_PROXY"] == "http://127.0.0.1:7890"
 
 
 def test_parse_live_game_data_and_objectives() -> None:
@@ -34,7 +48,6 @@ def test_parse_live_game_data_and_objectives() -> None:
     assert snap.active_hp_pct == 83
     assert len(snap.allies) == 5
     assert len(snap.enemies) == 5
-    # Dragon was killed at 480s, respawn 300s -> 780s; current time 740s -> 40s left
     assert snap.objectives.ally_dragons == 1
     assert snap.objectives.next_dragon_in == 40
     assert not snap.objectives.dragon_is_elder
@@ -43,6 +56,69 @@ def test_parse_live_game_data_and_objectives() -> None:
     assert compact["time"] == "12:20"
     assert compact["objectives"]["timers"]["小龙"] == "40s后"
     assert len(compact["recent_events"]) >= 1
+
+
+def test_parse_champ_select_pick_and_finalized() -> None:
+    draft_pick = _sample_mock_champ_select(finalized=False)
+    assert draft_pick.my_position == "middle"
+    assert not draft_pick.my_pick_completed
+    assert draft_pick.my_pick_in_progress
+    assert not draft_pick.is_finalized
+    compact_pick = draft_pick.to_compact_dict()
+    assert compact_pick["my_position"] == "中单"
+    assert "塞拉斯" in compact_pick["bans"]
+
+    draft_final = _sample_mock_champ_select(finalized=True)
+    assert draft_final.my_pick_completed
+    assert draft_final.my_champion == "阿狸"
+    assert draft_final.is_finalized
+
+
+def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
+    cfg = load_config()
+    advisor = AgyPreGameAdvisor(cfg.agy, cwd=tmp_path)
+
+    fake_pick_json = {
+        "draft_summary": "缺稳定AP先手与游走节奏",
+        "recommendations": [
+            {"champion": "阿狸", "reason": "配佛耶戈泰坦抓单极强"},
+            {"champion": "岩雀", "reason": "限制盲僧鳄鱼突进"},
+        ],
+    }
+    with patch("lol_coach.agy_bridge._run_oneshot_json", return_value=(fake_pick_json, 1.5, "")):
+        advice = advisor.recommend_champions(_sample_mock_champ_select(finalized=False))
+    assert len(advice.recommendations) == 2
+    assert advice.recommendations[0].champion == "阿狸"
+
+    fake_plan_json = {
+        "role_identity": "中期节奏发动机与侧翼抓单核心",
+        "early_game": "抢中线权帮打野控巢虫与首条小龙",
+        "mid_game": "转边线推线靠中控二三条小龙视野",
+        "late_game": "围绕大龙侧翼魅惑逼金克丝闪现",
+        "teamfight_plan": "等前排吃发条大招后再R进场盯金克丝，防盲僧踢回",
+        "compact_memory": "阿狸中期节奏抓单核，团战侧翼盯金克丝。",
+    }
+    with patch("lol_coach.agy_bridge._run_oneshot_json", return_value=(fake_plan_json, 2.0, "")):
+        plan = advisor.generate_plan_from_draft(_sample_mock_champ_select(finalized=True))
+    assert plan.role_identity == "中期节奏发动机与侧翼抓单核心"
+    assert "金克丝" in plan.teamfight_plan
+
+    # Hand off pre-game plan into in-game session and preserve across reset_match(keep_pregame_plan=True)
+    session = AgyCoachSession(cfg.agy, cwd=tmp_path)
+    session.set_pregame_plan(plan)
+    session.reset_match(keep_pregame_plan=True)
+    assert session.has_pregame_plan()
+
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+    prompt = session._build_prompt(
+        snapshot=snap,
+        trigger_reason="定时巡检",
+        minimap_path=None,
+        is_opening=False,
+        is_manual=False,
+    )
+    assert "身份定位：中期节奏发动机与侧翼抓单核心" in prompt
+    assert "团战打法：等前排吃发条大招后再R进场盯金克丝，防盲僧踢回" in prompt
 
 
 def test_trigger_opening_objective_cooldown_and_manual() -> None:
@@ -57,16 +133,13 @@ def test_trigger_opening_objective_cooldown_and_manual() -> None:
     d1 = trigger.evaluate(snap_open)
     assert d1.should_analyze and d1.is_opening
 
-    # 10s later -> in cooldown, should not trigger automatically
     raw["gameData"]["gameTime"] = 26.0
     d2 = trigger.evaluate(parse_all_game_data(raw, cfg))
     assert not d2.should_analyze
 
-    # Manual hotkey bypasses cooldown
     d3 = trigger.evaluate(parse_all_game_data(raw, cfg), manual_requested=True)
     assert d3.should_analyze and d3.is_manual
 
-    # At 260s -> first dragon spawns at 300s (40s left <= 50s lead) -> triggers warning
     raw["gameData"]["gameTime"] = 260.0
     d4 = trigger.evaluate(parse_all_game_data(raw, cfg))
     assert d4.should_analyze
@@ -79,9 +152,8 @@ def test_trigger_player_death_and_item_spike() -> None:
     raw = _sample_mock_raw_game_data()
     raw["gameData"]["gameTime"] = 20.0
     raw["events"]["Events"] = []
-    trigger.evaluate(parse_all_game_data(raw, cfg))  # opening
+    trigger.evaluate(parse_all_game_data(raw, cfg))
 
-    # Player dies at t=50s
     raw["gameData"]["gameTime"] = 50.0
     for p in raw["allPlayers"]:
         if p["championName"] == "Ahri":
@@ -91,7 +163,6 @@ def test_trigger_player_death_and_item_spike() -> None:
     assert d_death.should_analyze
     assert "阵亡" in d_death.reason
 
-    # Player buys a new legendary item at t=80s
     raw["gameData"]["gameTime"] = 80.0
     for p in raw["allPlayers"]:
         if p["championName"] == "Ahri":
