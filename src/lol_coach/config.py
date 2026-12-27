@@ -43,7 +43,7 @@ class AgyConfig:
     executable: str = "agy"
     http_proxy: str = "http://127.0.0.1:7890"
     https_proxy: str = "http://127.0.0.1:7890"
-    model: str = "gemini-4-hydrogen-medium"
+    model: str = "gemini-4-hydrogen-low"
     opening_model: str = ""
     timeout_sec: float = 35.0
     pregame_timeout_sec: float = 45.0

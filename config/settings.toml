@@ -43,8 +43,8 @@ executable = "agy"
 # Local proxy injected into agy CLI subprocess environment
 http_proxy = "http://127.0.0.1:7890"
 https_proxy = "http://127.0.0.1:7890"
-# Default model (Gemini Hydrogen Medium)
-model = "gemini-4-hydrogen-medium"
+# Default model (Gemini Hydrogen Low)
+model = "gemini-4-hydrogen-low"
 # Optional model override for pre-game draft & tactical briefing (leave empty to reuse `model`)
 opening_model = ""
 timeout_sec = 35.0

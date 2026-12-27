@@ -43,7 +43,7 @@ def test_load_default_config_for_1680x1050_and_proxy() -> None:
     assert cfg.overlay.history_max_items == 8
     assert cfg.overlay.plan_button_enabled is True
     assert cfg.trigger.plan_hotkey == "f7"
-    assert cfg.agy.model == "gemini-4-hydrogen-medium"
+    assert cfg.agy.model == "gemini-4-hydrogen-low"
     assert cfg.agy.http_proxy == "http://127.0.0.1:7890"
     assert cfg.agy.https_proxy == "http://127.0.0.1:7890"
     assert cfg.agy.schema_path.exists()
@@ -221,7 +221,7 @@ def test_agy_bridge_handles_stream_json_turn(tmp_path: Path) -> None:
 
     cfg = AgyConfig(
         executable="agy",
-        model="gemini-4-hydrogen-medium",
+        model="gemini-4-hydrogen-low",
         frames_dir=tmp_path / "frames",
         schema_path=schema_file,
     )
@@ -314,7 +314,7 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
         matches_dir=tmp_path / "matches",
         archive_frames=True,
     )
-    agy_cfg = AgyConfig(model="gemini-4-hydrogen-medium")
+    agy_cfg = AgyConfig(model="gemini-4-hydrogen-low")
     mgr = MatchArchiveManager(archive_cfg, agy_cfg)
 
     # 1. Pre-game BP recommendation
@@ -447,7 +447,7 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
 
 def test_match_archive_dodged_pregame_and_midgame_interrupt(tmp_path: Path) -> None:
     archive_cfg = ArchiveConfig(enabled=True, matches_dir=tmp_path / "matches", archive_frames=True)
-    agy_cfg = AgyConfig(model="gemini-4-hydrogen-medium")
+    agy_cfg = AgyConfig(model="gemini-4-hydrogen-low")
     mgr = MatchArchiveManager(archive_cfg, agy_cfg)
 
     # Dodged Champ Select closes cleanly and does not merge into next match
@@ -476,7 +476,7 @@ def test_match_archive_dodged_pregame_and_midgame_interrupt(tmp_path: Path) -> N
 def test_archive_query_helpers_and_path_traversal_guard(tmp_path: Path) -> None:
     matches_dir = tmp_path / "matches"
     archive_cfg = ArchiveConfig(enabled=True, matches_dir=matches_dir, archive_frames=True)
-    agy_cfg = AgyConfig(model="gemini-4-hydrogen-medium")
+    agy_cfg = AgyConfig(model="gemini-4-hydrogen-low")
     mgr = MatchArchiveManager(archive_cfg, agy_cfg)
 
     # Create a Chinese-named draft archive to verify UTF-8 URL encoding/decoding
