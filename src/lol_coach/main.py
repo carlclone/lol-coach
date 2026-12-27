@@ -154,6 +154,17 @@ class LiveCoachRunner:
             if phase in {"None", "Lobby", "Matchmaking", "ReadyCheck"}:
                 self._last_pick_fp = ""
                 self._last_plan_fp = ""
+            if manual_now:
+                if not self._lcu.is_connected:
+                    self._overlay.show_status(
+                        "未连接到 LoL 客户端 (LCU)，请确认客户端已运行",
+                        duration_sec=5.0,
+                    )
+                else:
+                    self._overlay.show_status(
+                        f"当前客户端状态：{phase or '大厅'}，进入选人或对局后将自动触发",
+                        duration_sec=4.0,
+                    )
             return
 
         # Stage 1: Before locking in -> Hero Recommendation

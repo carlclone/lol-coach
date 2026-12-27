@@ -200,19 +200,29 @@ def _parse_lockfile(path: Path) -> tuple[int, str] | None:
     return None
 
 
-def _discover_lcu_credentials(lockfile_override: str = "") -> tuple[int, str] | None:
-    """Discover local League Client Update (LCU) HTTPS port & auth token safely."""
-    if lockfile_override:
-        parsed = _parse_lockfile(Path(lockfile_override))
-        if parsed:
-            return parsed
+def _parse_cmdline_credentials(text: str) -> tuple[int, str] | None:
+    port_m = re.search(r"--app-port=(\d+)", text)
+    token_m = re.search(r"--remoting-auth-token=([\w\-]+)", text)
+    if port_m and token_m:
+        return int(port_m.group(1)), token_m.group(1)
+    return None
 
-    # Method 1: Read LeagueClientUx.exe command line via PowerShell CIM (works on Win10/11)
+
+def _query_lcu_processes() -> tuple[tuple[int, str] | None, set[int], set[int]]:
+    """Query LeagueClientUx / LeagueClient processes via PowerShell CIM.
+
+    Returns (cmdline_creds, ux_pids, app_pids).
+    Note: On Tencent WeGame CN client, LeagueClientUx.exe often runs elevated so
+    CommandLine is empty for non-admin callers, while ProcessId is still visible.
+    """
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     ps_cmd = (
-        "(Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe'\" "
-        "| Select-Object -First 1 -ExpandProperty CommandLine)"
+        "Get-CimInstance Win32_Process "
+        "-Filter \"Name='LeagueClientUx.exe' OR Name='LeagueClient.exe'\" "
+        "| ForEach-Object { \"$($_.Name)|$($_.ProcessId)|$($_.CommandLine)\" }"
     )
+    ux_pids: set[int] = set()
+    app_pids: set[int] = set()
     try:
         out = subprocess.check_output(
             ["powershell", "-NoProfile", "-Command", ps_cmd],
@@ -222,26 +232,142 @@ def _discover_lcu_credentials(lockfile_override: str = "") -> tuple[int, str] | 
             timeout=3.5,
             creationflags=creationflags,
         )
-        port_m = re.search(r"--app-port=(\d+)", out)
-        token_m = re.search(r"--remoting-auth-token=([\w\-]+)", out)
-        if port_m and token_m:
-            return int(port_m.group(1)), token_m.group(1)
     except Exception:
-        pass
+        return None, ux_pids, app_pids
 
-    # Method 2: Check common Riot / WeGame lockfile locations
-    candidates = [
-        Path(r"C:\Riot Games\League of Legends\lockfile"),
-        Path(r"D:\Riot Games\League of Legends\lockfile"),
-        Path(r"C:\WeGameApps\英雄联盟\LeagueClient\lockfile"),
-        Path(r"D:\WeGameApps\英雄联盟\LeagueClient\lockfile"),
-    ]
-    for p in candidates:
-        if p.exists():
-            parsed = _parse_lockfile(p)
+    for raw_line in out.splitlines():
+        line = raw_line.strip()
+        if not line or "|" not in line:
+            continue
+        parts = line.split("|", 2)
+        if len(parts) < 2:
+            continue
+        name = parts[0].strip().lower()
+        try:
+            pid = int(parts[1].strip())
+        except ValueError:
+            continue
+        cmdline = parts[2] if len(parts) > 2 else ""
+
+        if name == "leagueclientux.exe":
+            ux_pids.add(pid)
+            if cmdline:
+                creds = _parse_cmdline_credentials(cmdline)
+                if creds:
+                    return creds, ux_pids, app_pids
+        elif name == "leagueclient.exe":
+            app_pids.add(pid)
+
+    return None, ux_pids, app_pids
+
+
+def _candidate_install_roots(lockfile_override: str = "") -> list[Path]:
+    roots: list[Path] = []
+    if lockfile_override:
+        p = Path(lockfile_override)
+        roots.append(p.parent if p.is_file() or p.suffix or p.name == "lockfile" else p)
+
+    drives = ("C", "D", "E", "F")
+    rel_dirs = (
+        r"WeGameApps\英雄联盟\LeagueClient",
+        r"Tencent Games\英雄联盟\LeagueClient",
+        r"Program Files\WeGameApps\英雄联盟\LeagueClient",
+        r"英雄联盟\LeagueClient",
+        r"Riot Games\League of Legends",
+        r"Riot Games\League of Legends\Logs\LeagueClient Logs",
+    )
+    for d in drives:
+        drive_root = Path(f"{d}:\\")
+        if not drive_root.exists():
+            continue
+        for rel in rel_dirs:
+            cand = drive_root / rel
+            if cand.exists():
+                roots.append(cand)
+    return roots
+
+
+def _discover_from_ux_logs(
+    ux_pids: set[int],
+    app_pids: set[int],
+    search_dirs: list[Path],
+) -> tuple[int, str] | None:
+    """Fallback for WeGame CN / elevated LeagueClientUx: parse --app-port & token from live *_LeagueClientUx.log."""
+    if not ux_pids and not app_pids:
+        return None
+
+    log_files: list[Path] = []
+    for d in search_dirs:
+        try:
+            if d.is_dir():
+                log_files.extend(d.glob("*_LeagueClientUx.log"))
+        except OSError:
+            continue
+
+    if not log_files:
+        return None
+
+    def _sort_key(path: Path) -> tuple[int, float]:
+        name = path.name
+        exact_ux = any(f"_{pid}_LeagueClientUx.log" in name for pid in ux_pids)
+        exact_app = any(f"_{pid}_" in name for pid in app_pids)
+        priority = 2 if exact_ux else (1 if exact_app else 0)
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        return (priority, mtime)
+
+    log_files.sort(key=_sort_key, reverse=True)
+
+    for log_path in log_files[:8]:
+        try:
+            with log_path.open("rb") as fh:
+                head = fh.read(8192).decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+
+        creds = _parse_cmdline_credentials(head)
+        if not creds:
+            continue
+
+        # Ensure this log belongs to the currently running LeagueClient session (avoid stale logs)
+        app_pid_m = re.search(r"--app-pid=(\d+)", head)
+        if app_pid_m and app_pids:
+            log_app_pid = int(app_pid_m.group(1))
+            if log_app_pid not in app_pids:
+                continue
+
+        logger.debug("Discovered LCU credentials from Ux log: %s", log_path)
+        return creds
+
+    return None
+
+
+def _discover_lcu_credentials(lockfile_override: str = "") -> tuple[int, str] | None:
+    """Discover local League Client Update (LCU) HTTPS port & auth token safely."""
+    if lockfile_override:
+        parsed = _parse_lockfile(Path(lockfile_override))
+        if parsed:
+            return parsed
+
+    # Method 1: Read LeagueClientUx.exe command line via PowerShell CIM (works when not elevated / Global client)
+    cmdline_creds, ux_pids, app_pids = _query_lcu_processes()
+    if cmdline_creds:
+        return cmdline_creds
+
+    search_dirs = _candidate_install_roots(lockfile_override)
+
+    # Method 2: Check non-empty lockfile in common Riot / WeGame directories
+    for root in search_dirs:
+        lockfile = root / "lockfile"
+        if lockfile.exists():
+            parsed = _parse_lockfile(lockfile)
             if parsed:
                 return parsed
-    return None
+
+    # Method 3: Parse live *_LeagueClientUx.log (works on WeGame CN even without Admin privileges)
+    return _discover_from_ux_logs(ux_pids=ux_pids, app_pids=app_pids, search_dirs=search_dirs)
 
 
 class LcuClient:
@@ -255,6 +381,10 @@ class LcuClient:
         self._champ_map: dict[int, str] = {}
         self._mastery_pool: list[str] = []
 
+    @property
+    def is_connected(self) -> bool:
+        return self._client is not None
+
     def _ensure_connected(self) -> bool:
         if self._client is not None:
             return True
@@ -267,6 +397,7 @@ class LcuClient:
             auth=("riot", self._token),
             verify=False,
             timeout=1.5,
+            trust_env=False,
         )
         logger.info("Connected to local LCU API on port %d.", self._port)
         self._load_static_caches()

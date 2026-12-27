@@ -389,8 +389,12 @@ class LiveClientCollector:
     def __init__(self, live_cfg: LiveApiConfig, trigger_cfg: TriggerConfig) -> None:
         self._live_cfg = live_cfg
         self._trigger_cfg = trigger_cfg
-        # Riot uses a self-signed certificate on localhost:2999
-        self._client = httpx.Client(verify=False, timeout=live_cfg.request_timeout_sec)
+        # Riot uses a self-signed certificate on localhost:2999; bypass system proxy for localhost
+        self._client = httpx.Client(
+            verify=False,
+            timeout=live_cfg.request_timeout_sec,
+            trust_env=False,
+        )
 
     def fetch(self) -> GameSnapshot | None:
         try:

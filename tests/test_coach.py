@@ -15,6 +15,7 @@ from lol_coach.agy_bridge import (
 )
 from lol_coach.collector import parse_all_game_data
 from lol_coach.config import AgyConfig, TriggerConfig, load_config
+from lol_coach.lcu_client import _discover_from_ux_logs
 from lol_coach.main import _sample_mock_champ_select, _sample_mock_raw_game_data
 from lol_coach.trigger import EventTrigger
 from lol_coach.vision import generate_mock_screen
@@ -221,3 +222,26 @@ def test_agy_bridge_handles_stream_json_turn(tmp_path: Path) -> None:
     assert dec.urgency == "high"
     assert dec.direction == "推中线后立刻抢小龙视野"
     assert dec.next_objective == "小龙 0:40"
+
+
+def test_discover_lcu_credentials_from_ux_logs_matches_live_pid(tmp_path: Path) -> None:
+    stale_log = tmp_path / "2026-12-27T10-00-00_1111_2222_LeagueClientUx.log"
+    stale_log.write_text(
+        "000000.000| OKAY| Command line arguments: --remoting-auth-token=OLD_TOKEN --app-port=50001 --app-pid=1111\n",
+        encoding="utf-8",
+    )
+    live_log = tmp_path / "2026-12-27T19-24-43_19740_5820_LeagueClientUx.log"
+    live_log.write_text(
+        "000000.000| OKAY| Command line arguments: --remoting-auth-token=LIVE-Tok_99 --app-port=53753 --app-pid=19740\n",
+        encoding="utf-8",
+    )
+
+    creds = _discover_from_ux_logs(ux_pids={5820}, app_pids={19740}, search_dirs=[tmp_path])
+    assert creds == (53753, "LIVE-Tok_99")
+
+    # When only stale log exists and does not match running app PID, return None
+    no_match = _discover_from_ux_logs(ux_pids={9999}, app_pids={8888}, search_dirs=[tmp_path])
+    assert no_match is None
+
+    # When client is not running (empty PIDs), do not read stale logs
+    assert _discover_from_ux_logs(ux_pids=set(), app_pids=set(), search_dirs=[tmp_path]) is None
