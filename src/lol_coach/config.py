@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import tomllib
+from typing import Any
 
 
 @dataclass(slots=True)
@@ -186,3 +190,188 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         ui=ui,
         config_path=cfg_file if cfg_file.exists() else None,
     )
+
+
+DEFAULT_AGY_MODELS: list[tuple[str, str]] = [
+    ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"),
+    ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
+    ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+    ("gemini-4-hydrogen-xhigh", "Gemini Hydrogen (XHigh)"),
+    ("gemini-helium-low", "Gemini Helium (Low)"),
+    ("gemini-helium-medium", "Gemini Helium (Medium)"),
+    ("gemini-helium-high", "Gemini Helium (High)"),
+    ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+    ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+    ("gemini-4-carbon-high", "Gemini Carbon (High)"),
+    ("gemini-4-neon-low", "Gemini Neon (Low)"),
+    ("gemini-4-neon-medium", "Gemini Neon (Medium)"),
+    ("gemini-4-neon-high", "Gemini Neon (High)"),
+    ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+    ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+    ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+    ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+]
+
+
+def list_available_agy_models(executable: str = "agy", timeout_sec: float = 4.0) -> list[dict[str, str]]:
+    """Query `agy models` for available models, falling back to DEFAULT_AGY_MODELS."""
+    exe = shutil.which(executable)
+    if exe:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(
+                [exe, "models"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                creationflags=creationflags,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                parsed: list[dict[str, str]] = []
+                for line in proc.stdout.splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.lower().startswith("fetching"):
+                        continue
+                    if "\t" in stripped:
+                        model_id, label = stripped.split("\t", 1)
+                    else:
+                        parts = stripped.split(None, 1)
+                        model_id = parts[0]
+                        label = parts[1] if len(parts) > 1 else parts[0]
+                    model_id = model_id.strip()
+                    label = label.strip() or model_id
+                    if model_id:
+                        parsed.append({"id": model_id, "label": label})
+                if parsed:
+                    return parsed
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    return [{"id": mid, "label": label} for mid, label in DEFAULT_AGY_MODELS]
+
+
+def _format_toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _upsert_toml_keys(raw_text: str, section_updates: dict[str, dict[str, Any]]) -> str:
+    """Update or insert keys in TOML text while preserving comments and layout."""
+    lines = raw_text.splitlines()
+    pending: dict[str, dict[str, Any]] = {
+        sec: dict(keys) for sec, keys in section_updates.items() if keys
+    }
+    section_re = re.compile(r"^\s*\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$")
+
+    out: list[str] = []
+    current_section: str | None = None
+
+    def _flush_missing(sec: str | None) -> None:
+        if sec and sec in pending and pending[sec]:
+            for k, v in pending[sec].items():
+                out.append(f"{k} = {_format_toml_value(v)}")
+            pending[sec].clear()
+
+    for line in lines:
+        sec_match = section_re.match(line)
+        if sec_match:
+            _flush_missing(current_section)
+            current_section = sec_match.group(1)
+            out.append(line)
+            continue
+
+        if current_section and current_section in pending and pending[current_section]:
+            stripped = line.lstrip()
+            if not stripped.startswith("#"):
+                replaced = False
+                for key in list(pending[current_section].keys()):
+                    key_match = re.match(rf"^(\s*{re.escape(key)}\s*=\s*).*$", line)
+                    if key_match:
+                        val = pending[current_section].pop(key)
+                        out.append(f"{key_match.group(1)}{_format_toml_value(val)}")
+                        replaced = True
+                        break
+                if replaced:
+                    continue
+
+        out.append(line)
+
+    _flush_missing(current_section)
+
+    for sec, keys in pending.items():
+        if not keys:
+            continue
+        if out and out[-1].strip():
+            out.append("")
+        out.append(f"[{sec}]")
+        for k, v in keys.items():
+            out.append(f"{k} = {_format_toml_value(v)}")
+
+    return "\n".join(out) + "\n"
+
+
+def save_config_updates(cfg: AppConfig, updates: dict[str, Any]) -> AppConfig:
+    """Validate, persist to settings.toml, and apply config updates in-memory."""
+    agy_updates: dict[str, Any] = {}
+    capture_updates: dict[str, Any] = {}
+    archive_updates: dict[str, Any] = {}
+
+    if "model" in updates:
+        model = str(updates["model"]).strip()
+        if not model:
+            raise ValueError("模型名称不能为空")
+        agy_updates["model"] = model
+
+    if "opening_model" in updates:
+        agy_updates["opening_model"] = str(updates["opening_model"]).strip()
+
+    if "http_proxy" in updates:
+        agy_updates["http_proxy"] = str(updates["http_proxy"]).strip()
+
+    if "https_proxy" in updates:
+        agy_updates["https_proxy"] = str(updates["https_proxy"]).strip()
+
+    if "only_when_lol_foreground" in updates:
+        capture_updates["only_when_lol_foreground"] = bool(updates["only_when_lol_foreground"])
+
+    if "archive_enabled" in updates:
+        archive_updates["enabled"] = bool(updates["archive_enabled"])
+
+    if "archive_frames" in updates:
+        archive_updates["archive_frames"] = bool(updates["archive_frames"])
+
+    section_updates: dict[str, dict[str, Any]] = {}
+    if agy_updates:
+        section_updates["agy"] = agy_updates
+    if capture_updates:
+        section_updates["capture"] = capture_updates
+    if archive_updates:
+        section_updates["archive"] = archive_updates
+
+    target_path = cfg.config_path or (cfg.root_dir / "config" / "settings.toml")
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_text = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+    new_text = _upsert_toml_keys(existing_text, section_updates)
+    tomllib.loads(new_text)
+    target_path.write_text(new_text, encoding="utf-8")
+    cfg.config_path = target_path
+
+    # Apply to in-memory config immediately
+    for k, v in agy_updates.items():
+        setattr(cfg.agy, k, v)
+    for k, v in capture_updates.items():
+        setattr(cfg.capture, k, v)
+    for k, v in archive_updates.items():
+        setattr(cfg.archive, k, v)
+
+    return cfg

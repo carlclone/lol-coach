@@ -33,7 +33,7 @@ from lol_coach.archive import (
     resolve_match_dir,
 )
 from lol_coach.collector import parse_all_game_data
-from lol_coach.config import AppConfig
+from lol_coach.config import AppConfig, list_available_agy_models, save_config_updates
 from lol_coach.vision import generate_mock_screen
 
 logger = logging.getLogger(__name__)
@@ -387,6 +387,8 @@ class CoachWebApp:
         self.controller = controller or CoachProcessController(cfg)
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._models_cache: list[dict[str, str]] | None = None
+        self._models_cache_ts: float = 0.0
 
     @property
     def matches_dir(self) -> Path:
@@ -404,6 +406,7 @@ class CoachWebApp:
             "active_match_status": live_match["status"] if live_match else "",
             "config": {
                 "model": self.cfg.agy.model,
+                "opening_model": self.cfg.agy.opening_model,
                 "http_proxy": self.cfg.agy.http_proxy,
                 "hotkey": self.cfg.trigger.hotkey.upper(),
                 "plan_hotkey": self.cfg.trigger.plan_hotkey.upper(),
@@ -413,6 +416,66 @@ class CoachWebApp:
             },
             "server_time": _now_iso(),
         }
+
+    def get_available_models(self, force_refresh: bool = False) -> list[dict[str, str]]:
+        now = time.monotonic()
+        if force_refresh or self._models_cache is None or (now - self._models_cache_ts) > 120.0:
+            self._models_cache = list_available_agy_models(self.cfg.agy.executable)
+            self._models_cache_ts = now
+        return list(self._models_cache)
+
+    def build_config_payload(self, force_refresh_models: bool = False) -> dict[str, Any]:
+        models = self.get_available_models(force_refresh=force_refresh_models)
+        known_ids = {m["id"] for m in models}
+        for current_id in (self.cfg.agy.model, self.cfg.agy.opening_model):
+            if current_id and current_id not in known_ids:
+                models.insert(0, {"id": current_id, "label": f"{current_id} (当前配置)"})
+                known_ids.add(current_id)
+
+        return {
+            "config": {
+                "model": self.cfg.agy.model,
+                "opening_model": self.cfg.agy.opening_model,
+                "http_proxy": self.cfg.agy.http_proxy,
+                "https_proxy": self.cfg.agy.https_proxy,
+                "only_when_lol_foreground": self.cfg.capture.only_when_lol_foreground,
+                "archive_enabled": self.cfg.archive.enabled,
+                "archive_frames": self.cfg.archive.archive_frames,
+                "hotkey": self.cfg.trigger.hotkey.upper(),
+                "plan_hotkey": self.cfg.trigger.plan_hotkey.upper(),
+                "config_path": str(self.cfg.config_path or (self.cfg.root_dir / "config" / "settings.toml")),
+            },
+            "available_models": models,
+            "coach_running": bool(self.controller.status().get("running")),
+        }
+
+    def update_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        restart_requested = bool(payload.get("restart_coach", False))
+        updates = {
+            k: payload[k]
+            for k in (
+                "model",
+                "opening_model",
+                "http_proxy",
+                "https_proxy",
+                "only_when_lol_foreground",
+                "archive_enabled",
+                "archive_frames",
+            )
+            if k in payload
+        }
+        save_config_updates(self.cfg, updates)
+        was_running = bool(self.controller.status().get("running"))
+        restarted = False
+        if restart_requested and was_running:
+            self.controller.stop()
+            start_res = self.controller.start()
+            restarted = bool(start_res.get("ok"))
+        result = self.build_config_payload()
+        result["ok"] = True
+        result["restarted"] = restarted
+        result["restart_required"] = was_running and not restarted
+        return result
 
     def build_matches_payload(self) -> dict[str, Any]:
         matches = list_archived_matches(self.matches_dir)
@@ -553,6 +616,11 @@ def _make_handler(app: CoachWebApp) -> type[BaseHTTPRequestHandler]:
                 self._send_json(app.build_status_payload())
                 return
 
+            if path == "/api/config":
+                refresh_models = "refresh=1" in parsed.query
+                self._send_json(app.build_config_payload(force_refresh_models=refresh_models))
+                return
+
             if path == "/api/matches":
                 self._send_json(app.build_matches_payload())
                 return
@@ -610,7 +678,18 @@ def _make_handler(app: CoachWebApp) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
-            _ = self._read_json_body()
+            body = self._read_json_body()
+
+            if path == "/api/config":
+                try:
+                    res = app.update_config(body)
+                    self._send_json(res)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    logger.exception("Failed to update config: %s", exc)
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
 
             if path == "/api/coach/start":
                 res = app.controller.start()

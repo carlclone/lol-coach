@@ -51,6 +51,9 @@
         <button class="btn btn-ghost" id="btn-open-root" type="button" title="在资源管理器中打开归档目录">
           归档目录
         </button>
+        <button class="btn btn-ghost" id="btn-open-settings" type="button" title="修改分析模型、代理与归档设置">
+          ⚙ 设置
+        </button>
         <button class="btn btn-icon-only" id="btn-refresh" type="button" title="手动刷新历史记录">
           ↻
         </button>
@@ -175,6 +178,69 @@
         <button class="btn btn-ghost" id="confirm-cancel" type="button">取消</button>
         <button class="btn btn-danger" id="confirm-ok" type="button">确认删除</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-card modal-card-lg">
+      <div class="modal-header-row">
+        <div>
+          <h3 id="settings-title">教练参数设置</h3>
+          <div class="modal-sub" id="settings-config-path">写入 config/settings.toml</div>
+        </div>
+        <button class="btn btn-xs btn-ghost" id="btn-settings-close" type="button">✕</button>
+      </div>
+
+      <form id="settings-form" class="settings-form">
+        <div class="form-field">
+          <label for="cfg-model">局中实时分析模型（`model`）</label>
+          <select id="cfg-model" class="form-select"></select>
+          <div class="form-hint">默认 `gemini-4-hydrogen-low` 响应最快；需要更深推理时可切回 Medium / High。</div>
+        </div>
+
+        <div class="form-field">
+          <label for="cfg-opening-model">局前 BP / 战术简报模型（`opening_model`）</label>
+          <select id="cfg-opening-model" class="form-select"></select>
+          <div class="form-hint">选「跟随局中模型」时复用上方模型；也可单独指定更高档模型做局前规划。</div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="cfg-http-proxy">HTTP 代理（`http_proxy`）</label>
+            <input id="cfg-http-proxy" class="form-input" type="text" placeholder="http://127.0.0.1:7890" />
+          </div>
+          <div class="form-field">
+            <label for="cfg-https-proxy">HTTPS 代理（`https_proxy`）</label>
+            <input id="cfg-https-proxy" class="form-input" type="text" placeholder="http://127.0.0.1:7890" />
+          </div>
+        </div>
+
+        <div class="form-checks">
+          <label class="check-row">
+            <input id="cfg-lol-foreground" type="checkbox" />
+            <span>仅在英雄联盟窗口处于前台时截图（切屏不截桌面）</span>
+          </label>
+          <label class="check-row">
+            <input id="cfg-archive-enabled" type="checkbox" />
+            <span>自动归档每局对局分析（match.json + report.md）</span>
+          </label>
+          <label class="check-row">
+            <input id="cfg-archive-frames" type="checkbox" />
+            <span>保存每次分析的游戏截图到对局 `frames/` 目录</span>
+          </label>
+        </div>
+
+        <div class="settings-notice hidden" id="settings-running-notice">
+          当前实时教练正在运行中，修改模型或代理需重启教练进程才会应用到新对局会话。
+        </div>
+
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="btn-settings-cancel" type="button">取消</button>
+          <button class="btn btn-gold" id="btn-settings-save" type="submit">保存设置</button>
+          <button class="btn btn-primary hidden" id="btn-settings-save-restart" type="button">保存并重启教练</button>
+        </div>
+      </form>
     </div>
   </div>
 

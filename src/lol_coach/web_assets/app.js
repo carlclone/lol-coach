@@ -165,7 +165,10 @@
 
       $("kbd-hotkey").textContent = cfg.hotkey || "F8";
       $("kbd-plan-hotkey").textContent = cfg.plan_hotkey || "F7";
-      $("config-subtitle").textContent = `模型: ${cfg.model || "-"} · 代理: ${cfg.http_proxy || "直连"}`;
+      const modelDesc = cfg.opening_model
+        ? `${cfg.model || "-"} (局前: ${cfg.opening_model})`
+        : cfg.model || "-";
+      $("config-subtitle").textContent = `模型: ${modelDesc} · 代理: ${cfg.http_proxy || "直连"}`;
       if (cfg.matches_dir) {
         $("empty-matches-dir").textContent = cfg.matches_dir;
       }
@@ -1008,6 +1011,97 @@
       await refreshStatus();
       await refreshMatches({ keepSelection: true, reloadDetail: true });
       showToast("已刷新历史分析列表");
+    });
+
+    // Settings Modal
+    function populateModelSelect(selectEl, models, currentVal, includeFollowOption = false) {
+      const options = [];
+      if (includeFollowOption) {
+        options.push(`<option value="">跟随局中模型 (默认)</option>`);
+      }
+      for (const m of models || []) {
+        const id = esc(m.id);
+        const label = esc(m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id);
+        options.push(`<option value="${id}">${label}</option>`);
+      }
+      selectEl.innerHTML = options.join("");
+      selectEl.value = currentVal || "";
+    }
+
+    async function openSettingsModal() {
+      try {
+        const data = await api("/api/config");
+        const cfg = data.config || {};
+        const models = data.available_models || [];
+        populateModelSelect($("cfg-model"), models, cfg.model, false);
+        populateModelSelect($("cfg-opening-model"), models, cfg.opening_model, true);
+        $("cfg-http-proxy").value = cfg.http_proxy || "";
+        $("cfg-https-proxy").value = cfg.https_proxy || "";
+        $("cfg-lol-foreground").checked = Boolean(cfg.only_when_lol_foreground);
+        $("cfg-archive-enabled").checked = Boolean(cfg.archive_enabled);
+        $("cfg-archive-frames").checked = Boolean(cfg.archive_frames);
+        $("settings-config-path").textContent = cfg.config_path || "config/settings.toml";
+
+        const running = Boolean(data.coach_running);
+        $("settings-running-notice").classList.toggle("hidden", !running);
+        $("btn-settings-save-restart").classList.toggle("hidden", !running);
+        $("settings-modal").classList.remove("hidden");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    }
+
+    function closeSettingsModal() {
+      $("settings-modal").classList.add("hidden");
+    }
+
+    async function submitSettings(restartCoach = false) {
+      const saveBtn = $("btn-settings-save");
+      const restartBtn = $("btn-settings-save-restart");
+      saveBtn.disabled = true;
+      restartBtn.disabled = true;
+      try {
+        const payload = {
+          model: $("cfg-model").value,
+          opening_model: $("cfg-opening-model").value,
+          http_proxy: $("cfg-http-proxy").value.trim(),
+          https_proxy: $("cfg-https-proxy").value.trim(),
+          only_when_lol_foreground: $("cfg-lol-foreground").checked,
+          archive_enabled: $("cfg-archive-enabled").checked,
+          archive_frames: $("cfg-archive-frames").checked,
+          restart_coach: restartCoach,
+        };
+        const res = await api("/api/config", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        await refreshStatus();
+        closeSettingsModal();
+        if (res.restarted) {
+          showToast("设置已保存并已重启实时教练");
+        } else if (res.restart_required) {
+          showToast("设置已保存，重启实时教练后生效");
+        } else {
+          showToast("设置已保存到 settings.toml");
+        }
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        saveBtn.disabled = false;
+        restartBtn.disabled = false;
+      }
+    }
+
+    $("btn-open-settings").addEventListener("click", openSettingsModal);
+    $("btn-settings-close").addEventListener("click", closeSettingsModal);
+    $("btn-settings-cancel").addEventListener("click", closeSettingsModal);
+    $("settings-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      submitSettings(false);
+    });
+    $("btn-settings-save-restart").addEventListener("click", () => submitSettings(true));
+    $("settings-modal").addEventListener("click", (e) => {
+      if (e.target === $("settings-modal")) closeSettingsModal();
     });
 
     $("btn-create-demo").addEventListener("click", async () => {

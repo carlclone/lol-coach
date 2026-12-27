@@ -24,7 +24,14 @@ from lol_coach.archive import (
     resolve_archived_frame,
 )
 from lol_coach.collector import parse_all_game_data
-from lol_coach.config import AgyConfig, ArchiveConfig, OverlayConfig, TriggerConfig, load_config
+from lol_coach.config import (
+    AgyConfig,
+    ArchiveConfig,
+    OverlayConfig,
+    TriggerConfig,
+    load_config,
+    save_config_updates,
+)
 from lol_coach.lcu_client import _discover_from_ux_logs
 from lol_coach.main import _sample_mock_champ_select, _sample_mock_raw_game_data
 from lol_coach.overlay import ClickThroughOverlay
@@ -631,4 +638,114 @@ def test_web_ui_server_end_to_end_apis(tmp_path: Path) -> None:
             assert client.get(f"/api/matches/{match_id}").status_code == 404
     finally:
         app.stop()
+
+
+def test_web_ui_config_get_and_update_persists_toml(tmp_path: Path) -> None:
+    import httpx
+    from dataclasses import replace
+    from lol_coach.web_ui import CoachWebApp
+
+    cfg_file = tmp_path / "config" / "settings.toml"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text(
+        "# Preserve this comment\n"
+        "[capture]\n"
+        "only_when_lol_foreground = true\n\n"
+        "[agy]\n"
+        "# Model comment\n"
+        'model = "gemini-4-hydrogen-low"\n'
+        'opening_model = ""\n'
+        'http_proxy = "http://127.0.0.1:7890"\n'
+        'https_proxy = "http://127.0.0.1:7890"\n\n'
+        "[archive]\n"
+        "enabled = true\n"
+        "archive_frames = true\n",
+        encoding="utf-8",
+    )
+    cfg = replace(
+        load_config(cfg_file),
+        archive=ArchiveConfig(enabled=True, matches_dir=tmp_path / "matches", archive_frames=True),
+    )
+
+    class _FakeCtrl:
+        def __init__(self) -> None:
+            self.running = True
+            self.restarts = 0
+
+        def start(self) -> dict:
+            self.running = True
+            self.restarts += 1
+            return {"ok": True, "pid": 999}
+
+        def stop(self) -> dict:
+            self.running = False
+            return {"ok": True}
+
+        def status(self) -> dict:
+            return {"running": self.running, "pid": 999 if self.running else None, "logs": []}
+
+    ctrl = _FakeCtrl()
+    app = CoachWebApp(cfg, controller=ctrl)  # type: ignore[arg-type]
+    with patch("lol_coach.web_ui.list_available_agy_models", return_value=[
+        {"id": "gemini-4-hydrogen-low", "label": "Gemini Hydrogen (Low)"},
+        {"id": "gemini-4-hydrogen-medium", "label": "Gemini Hydrogen (Medium)"},
+    ]):
+        host, port = app.start(host="127.0.0.1", port=0)
+        base_url = f"http://{host}:{port}"
+        try:
+            with httpx.Client(base_url=base_url, trust_env=False, timeout=5.0) as client:
+                r_get = client.get("/api/config")
+                assert r_get.status_code == 200
+                body = r_get.json()
+                assert body["config"]["model"] == "gemini-4-hydrogen-low"
+                assert body["coach_running"] is True
+                assert len(body["available_models"]) == 2
+
+                # Empty model rejected
+                r_bad = client.post("/api/config", json={"model": "   "})
+                assert r_bad.status_code == 400
+
+                # Update model, opening_model, proxy, checkboxes + restart_coach
+                r_post = client.post(
+                    "/api/config",
+                    json={
+                        "model": "gemini-4-hydrogen-medium",
+                        "opening_model": "gemini-4-hydrogen-high",
+                        "http_proxy": "",
+                        "https_proxy": "",
+                        "only_when_lol_foreground": False,
+                        "archive_enabled": True,
+                        "archive_frames": False,
+                        "restart_coach": True,
+                    },
+                )
+                assert r_post.status_code == 200
+                updated = r_post.json()
+                assert updated["ok"] is True
+                assert updated["restarted"] is True
+                assert updated["config"]["model"] == "gemini-4-hydrogen-medium"
+                assert updated["config"]["opening_model"] == "gemini-4-hydrogen-high"
+                assert ctrl.restarts == 1
+
+                # Verify status endpoint reflects updated model immediately
+                r_status = client.get("/api/status")
+                assert r_status.json()["config"]["model"] == "gemini-4-hydrogen-medium"
+                assert r_status.json()["config"]["opening_model"] == "gemini-4-hydrogen-high"
+        finally:
+            app.stop()
+
+    # Verify TOML file preserved comments and reloads identically
+    saved_text = cfg_file.read_text(encoding="utf-8")
+    assert "# Preserve this comment" in saved_text
+    assert "# Model comment" in saved_text
+    reloaded = load_config(cfg_file)
+    assert reloaded.agy.model == "gemini-4-hydrogen-medium"
+    assert reloaded.agy.opening_model == "gemini-4-hydrogen-high"
+    assert reloaded.agy.http_proxy == ""
+    assert reloaded.capture.only_when_lol_foreground is False
+    assert reloaded.archive.archive_frames is False
+
+    # Direct helper call also works
+    save_config_updates(reloaded, {"model": "gemini-4-hydrogen-low"})
+    assert load_config(cfg_file).agy.model == "gemini-4-hydrogen-low"
 
