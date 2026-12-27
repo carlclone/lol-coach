@@ -1,0 +1,71 @@
+# LoL Real-time Macro Coach Configuration (1680x1050)
+
+[display]
+width = 1680
+height = 1050
+# mss monitor index: 1 = primary monitor
+monitor_index = 1
+
+[minimap]
+# Default minimap region for 1680x1050 (bottom-right, ~100% LoL minimap scale).
+# Run `uv run lol-coach calibrate` while in Practice Tool / Replay to fine-tune.
+left = 1405
+top = 775
+width = 265
+height = 265
+# Combine previous frame (left) + current frame (right) into a single image
+# so the VLM can infer champion movement and wave push direction in 1 read_file call.
+combine_prev_frame = true
+prev_frame_interval_sec = 8.0
+# Skip screenshot capture if League of Legends window is not in foreground
+only_when_lol_foreground = true
+# Keep only the latest N frame files in runtime/frames
+max_saved_frames = 12
+
+[overlay]
+# Top-center just below the in-game scoreboard for 1680x1050
+x = 500
+y = 58
+width = 680
+alpha = 0.88
+display_seconds = 25.0
+font_family = "Microsoft YaHei UI"
+# Show subtle "分析局势中..." status when you manually trigger with hotkey
+show_manual_thinking = true
+
+[agy]
+executable = "agy"
+# Fast model available on all plans; run `agy models` to inspect your account's options
+model = "gemini-helium-low"
+# Optional stronger model for 0:15 opening draft plan (leave empty to reuse `model`)
+opening_model = ""
+timeout_sec = 30.0
+# Rotate persistent stream-json session after N turns to prevent context bloat
+max_turns_per_session = 18
+frames_dir = "runtime/frames"
+schema_path = "config/decision_schema.json"
+# Keep false by default; workspace read_file is auto-allowed in headless mode
+dangerously_skip_permissions = false
+
+[trigger]
+poll_interval_sec = 1.0
+# Minimum interval between automatic macro callouts
+min_cooldown_sec = 25.0
+# Periodic check if nothing major happened for N seconds
+periodic_fallback_sec = 60.0
+# Warn N seconds before Dragon / Herald / Baron spawns
+objective_lead_sec = 50
+# Manual instant callout hotkey (bypasses cooldown). Examples: "f8", "f9", "scroll_lock"
+hotkey = "f8"
+# Initial objective spawn times in seconds (adjust if Riot season timers change)
+first_dragon_sec = 300
+first_grubs_sec = 360
+first_herald_sec = 840
+first_baron_sec = 1200
+dragon_respawn_sec = 300
+elder_respawn_sec = 360
+baron_respawn_sec = 360
+
+[live_api]
+url = "https://127.0.0.1:2999/liveclientdata/allgamedata"
+request_timeout_sec = 1.5

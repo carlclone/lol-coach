@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "properties": {
+    "should_notify": {
+      "type": "boolean",
+      "description": "True only when there is a meaningful, actionable macro direction worth showing the player now."
+    },
+    "urgency": {
+      "type": "string",
+      "enum": ["low", "medium", "high"],
+      "description": "Urgency level of the macro callout."
+    },
+    "direction": {
+      "type": "string",
+      "description": "Concise actionable macro instruction in Simplified Chinese, max 24 characters."
+    },
+    "reason": {
+      "type": "string",
+      "description": "One concise Chinese reason grounded in minimap movement and live stats, max 30 characters."
+    },
+    "next_objective": {
+      "type": "string",
+      "description": "Short tag for the current focus or upcoming objective timer, e.g. 小龙 0:45 or 推中一塔."
+    }
+  },
+  "required": ["should_notify", "urgency", "direction", "reason", "next_objective"]
+}

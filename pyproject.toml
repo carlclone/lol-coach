@@ -1,0 +1,30 @@
+[project]
+name = "lol-coach"
+version = "0.1.0"
+description = "Real-time League of Legends macro coach powered by Live Client Data API, minimap screenshots, and local agy CLI"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27.0",
+    "mss>=9.0.1",
+    "pillow>=10.4.0",
+    "pynput>=1.7.7",
+]
+
+[project.scripts]
+lol-coach = "lol_coach.main:cli"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lol_coach"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
