@@ -556,6 +556,8 @@
             ).toFixed(1)}s</span>
           </div>
           ${rec.draft_summary ? `<div class="bp-summary">阵容判断：${esc(rec.draft_summary)}</div>` : ""}
+          ${rec.swap_suggestion ? `<div class="bp-summary" style="color:#34d399">换位建议：${esc(rec.swap_suggestion)}</div>` : ""}
+          ${rec.teammate_notes ? `<div class="bp-summary" style="color:#c084fc">队友画像：${esc(rec.teammate_notes)}</div>` : ""}
           <div class="bp-rec-list">
             ${(rec.recommendations || [])
               .map(

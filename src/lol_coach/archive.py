@@ -255,8 +255,26 @@ def render_match_markdown(record: dict[str, Any]) -> str:
             lines.append("")
             if rec.get("draft_summary"):
                 lines.append(f"- **阵容判断**：{rec['draft_summary']}")
+            if rec.get("swap_suggestion"):
+                lines.append(f"- **换位建议**：{rec['swap_suggestion']}")
+            if rec.get("teammate_notes"):
+                lines.append(f"- **队友画像**：{rec['teammate_notes']}")
             for r_idx, item in enumerate(rec.get("recommendations") or [], 1):
                 lines.append(f"{r_idx}. **{item.get('champion', '')}** — {item.get('reason', '')}")
+            lines.append("")
+
+    lineup_profiles = record.get("lineup_profiles")
+    if isinstance(lineup_profiles, dict) and (lineup_profiles.get("allies") or lineup_profiles.get("enemies")):
+        lines.append("## 双方熟练度与位置画像（开局官方公开数据）")
+        lines.append("")
+        for side_title, side_key in (("己方画像", "allies"), ("敌方画像", "enemies")):
+            entries = lineup_profiles.get(side_key) or []
+            if not entries:
+                continue
+            lines.append(f"### {side_title}")
+            lines.append("")
+            for entry in entries:
+                lines.append(f"- {entry}")
             lines.append("")
 
     # Pre-game Tactical Plan
@@ -423,6 +441,7 @@ class MatchArchiveManager:
                 "pick_recommendations": [],
             },
             "pregame_plan": None,
+            "lineup_profiles": None,
             "opening_lineup": None,
             "final_summary": None,
             "analyses": [],
@@ -546,6 +565,8 @@ class MatchArchiveManager:
                     "recorded_at": _now_iso(),
                     "draft": compact_draft,
                     "draft_summary": advice.draft_summary,
+                    "swap_suggestion": advice.swap_suggestion,
+                    "teammate_notes": advice.teammate_notes,
                     "recommendations": [
                         {"champion": r.champion, "reason": r.reason}
                         for r in advice.recommendations
@@ -554,6 +575,19 @@ class MatchArchiveManager:
                     "raw_error": advice.raw_error,
                 }
             )
+            return self._flush_locked()
+
+    def record_lineup_profiles(self, profiles: dict[str, list[str]] | None) -> Path | None:
+        if not self._cfg.enabled or not profiles:
+            return None
+        with self._lock:
+            if self._record is None:
+                return None
+            self._record["lineup_profiles"] = {
+                "recorded_at": _now_iso(),
+                "allies": list(profiles.get("allies") or []),
+                "enemies": list(profiles.get("enemies") or []),
+            }
             return self._flush_locked()
 
     def record_pregame_plan(

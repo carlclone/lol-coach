@@ -65,6 +65,9 @@ class PreGameConfig:
     poll_interval_sec: float = 2.0
     lockfile_path: str = ""
     preferred_champions: list[str] = field(default_factory=list)
+    preferred_positions: list[str] = field(default_factory=list)
+    analyze_teammates: bool = True
+    teammate_recent_matches: int = 20
     fallback_briefing_in_game: bool = True
 
 

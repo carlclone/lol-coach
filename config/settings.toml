@@ -66,6 +66,12 @@ poll_interval_sec = 2.0
 lockfile_path = ""
 # Optional preferred champion pool for hero recommendations (leave empty to use LCU mastery / meta)
 preferred_champions = []
+# Optional preferred positions for role-swap analysis, e.g. ["middle", "top"] (leave empty to auto-infer from recent matches)
+preferred_positions = []
+# Fetch official LCU mastery & recent match history for visible teammates (and all 10 players once match loads)
+analyze_teammates = true
+# Number of recent matches to inspect for role distribution & winrate (1-20)
+teammate_recent_matches = 20
 # Auto-generate full tactical briefing at 0:15 if coach was launched after Champ Select
 fallback_briefing_in_game = true
 

@@ -41,6 +41,8 @@ class ChampRecommendation:
 class ChampPickAdvice:
     draft_summary: str
     recommendations: list[ChampRecommendation] = field(default_factory=list)
+    swap_suggestion: str = ""
+    teammate_notes: str = ""
     duration_sec: float = 0.0
     raw_error: str = ""
 
@@ -159,13 +161,17 @@ class AgyPreGameAdvisor:
     def recommend_champions(self, draft: ChampSelectSnapshot) -> ChampPickAdvice:
         draft_json = json.dumps(draft.to_compact_dict(), ensure_ascii=False)
         prompt = (
-            "你是英雄联盟高分段 BP 教练。请根据当前选人阶段双方已选/预选/禁用英雄，以及玩家分路与常用英雄池，"
-            "推荐 2~3 个当前最适合选用的英雄。\n"
+            "你是英雄联盟高分段 BP 教练。请根据当前选人阶段双方已选/预选/禁用英雄、玩家分路与常用英雄池，"
+            "以及可见队友的熟练度/近期分路/补位标记（ally_profiles），给出换位建议、队友画像提醒，并推荐 2~3 个当前最适合选用的英雄。\n"
             "要求：\n"
-            "1. 优先从玩家的 preferred_pool / mastery_pool 中挑选契合阵容的英雄；若池子为空或全被针对/禁用，再推荐版本万金油。\n"
-            "2. 严禁推荐已被禁用（bans）或已被双方选走的英雄。\n"
-            "3. 综合考虑：补足伤害类型（AP/AD）、开团/前排/保护缺口、对线克制关系。\n"
-            "4. 所有字段必须用简短中文，方便玩家在倒计时内一眼看完。\n"
+            "1. swap_suggestion（换位置分析）：结合 my_position、my_position_fit、my_is_autofilled、my_preferred_positions "
+            "以及 ally_profiles 中可见队友的主玩位置与官方补位标记，判断是否存在双赢换位或补位救火机会"
+            "（例如你分到副/补位且队友主玩该位置，或某队友被标记补位而你会他的位置）。若无需换位或路人匿名无法判断，简短写明“无需换位”或“仅可见己方/双排，暂无需换位”。\n"
+            "2. teammate_notes（队友画像）：提炼高熟练度绝活队友、补位预警、预选低熟练/练英雄提示；若均为匿名且无补位标记，可留空字符串。\n"
+            "3. 严禁对标记为“匿名路人”的队友编造战绩或熟练度，只能依据 JSON 中真实存在的字段判断。\n"
+            "4. recommendations：优先从玩家的 preferred_pool / mastery_pool 中挑选契合阵容的英雄；若池子为空或全被针对/禁用，再推荐版本万金油。"
+            "严禁推荐已被禁用（bans）或已被双方选走的英雄。综合考虑伤害类型（AP/AD）、开团/前排/保护缺口、对线克制，以及配合绝活队友或兜底补位队友。\n"
+            "5. 所有字段必须用简短中文，方便玩家在倒计时内一眼看完。\n"
             f"【当前选人JSON】{draft_json}"
         )
         data, elapsed, err = _run_oneshot_json(
@@ -189,6 +195,8 @@ class AgyPreGameAdvisor:
         return ChampPickAdvice(
             draft_summary=str(data.get("draft_summary", "")).strip(),
             recommendations=recs[:3],
+            swap_suggestion=str(data.get("swap_suggestion", "")).strip(),
+            teammate_notes=str(data.get("teammate_notes", "")).strip(),
             duration_sec=elapsed,
         )
 
@@ -196,31 +204,36 @@ class AgyPreGameAdvisor:
         draft_json = json.dumps(draft.to_compact_dict(), ensure_ascii=False)
         return self._generate_plan_from_payload(draft_json, source_label="选人定阵阶段")
 
-    def generate_plan_from_live(self, snapshot: GameSnapshot) -> PreGamePlan:
-        payload = json.dumps(
-            {
-                "side": "蓝方(左下)" if snapshot.active_team == "ORDER" else "红方(右上)",
-                "my_position": snapshot.active_position or "未知",
-                "my_champion": snapshot.active_champion,
-                "allies": [f"{p.position or '?'}:{p.champion}" for p in snapshot.allies],
-                "enemies": [f"{p.position or '?'}:{p.champion}" for p in snapshot.enemies],
-            },
-            ensure_ascii=False,
-        )
+    def generate_plan_from_live(
+        self,
+        snapshot: GameSnapshot,
+        lineup_profiles: dict[str, list[str]] | None = None,
+    ) -> PreGamePlan:
+        payload_dict: dict[str, Any] = {
+            "side": "蓝方(左下)" if snapshot.active_team == "ORDER" else "红方(右上)",
+            "my_position": snapshot.active_position or "未知",
+            "my_champion": snapshot.active_champion,
+            "allies": [f"{p.position or '?'}:{p.champion}" for p in snapshot.allies],
+            "enemies": [f"{p.position or '?'}:{p.champion}" for p in snapshot.enemies],
+        }
+        if lineup_profiles:
+            payload_dict["player_profiles"] = lineup_profiles
+        payload = json.dumps(payload_dict, ensure_ascii=False)
         return self._generate_plan_from_payload(payload, source_label="开局阵容阶段")
 
     def _generate_plan_from_payload(self, lineup_json: str, source_label: str) -> PreGamePlan:
         prompt = (
-            f"你是王者段位英雄联盟战术教练。现在处于【{source_label}】，请基于双方 10 人完整阵容，"
+            f"你是王者段位英雄联盟战术教练。现在处于【{source_label}】，请基于双方 10 人完整阵容"
+            "（若 JSON 中附带了 ally_profiles 或 player_profiles 双方熟练度/近期位置/补位画像，请一并结合），"
             "为玩家生成一份结构化、可直接照做的本局战术简报：\n"
             "1. role_identity：明确玩家在这套 10 人阵容里的核心身份定位（如主C/副C/开团先手/边线单带/保排反手）。\n"
             "2. skill_tips：本英雄最核心的技能用法提示（Q/W/E/R/被动核心连招、机制细节，以及针对敌方阵容必须捏住的关键技能）。\n"
-            "3. early_game（0-14分钟）：对线权、兵线处理、巢虫/第一条小龙与打野联动思路。\n"
+            "3. early_game（0-14分钟）：对线权、兵线处理、巢虫/第一条小龙与打野联动思路（有可靠画像时可指明帮绝活路或针对敌方补位路）。\n"
             "4. mid_game（14-25分钟）：转线归属（中路/边路）、控视野与二三条小龙/先锋节奏。\n"
             "5. late_game（25分钟后）：大龙/远古龙博弈与最终赢游戏条件。\n"
             "6. teamfight_plan：团战站位、进场时机、优先集火或保护对象、最需防备的敌方关键技能。\n"
             "7. compact_memory：压缩成 1~2 句话供局中实时 AI 继承记忆。\n"
-            "所有内容必须紧扣具体英雄互动，极度精炼、不说套话。\n"
+            "所有内容必须紧扣具体英雄互动，极度精炼、不说套话；绝不编造匿名或缺失玩家的数据。\n"
             f"【双方阵容JSON】{lineup_json}"
         )
         data, elapsed, err = _run_oneshot_json(
@@ -266,6 +279,7 @@ class AgyCoachSession:
         self._turns_in_session = 0
         self._opening_plan = ""
         self._pregame_plan: PreGamePlan | None = None
+        self._lineup_profiles: dict[str, list[str]] | None = None
         self._last_direction = ""
         self._lock = threading.Lock()
 
@@ -277,6 +291,11 @@ class AgyCoachSession:
                 self._opening_plan = plan.compact_memory
             elif plan.role_identity:
                 self._opening_plan = f"定位:{plan.role_identity} | 团战:{plan.teamfight_plan}"
+
+    def set_lineup_profiles(self, profiles: dict[str, list[str]] | None) -> None:
+        """Attach 10-player mastery & recent role scouting profiles fetched once match enters InProgress."""
+        with self._lock:
+            self._lineup_profiles = profiles
 
     def has_pregame_plan(self) -> bool:
         with self._lock:
@@ -350,6 +369,7 @@ class AgyCoachSession:
             if not keep_pregame_plan:
                 self._opening_plan = ""
                 self._pregame_plan = None
+                self._lineup_profiles = None
             self._last_direction = ""
             self.close()
 
@@ -460,6 +480,15 @@ class AgyCoachSession:
                 lines.append("\n".join(plan_lines))
             elif self._opening_plan:
                 lines.append(f"【本局前期既定思路】{self._opening_plan}")
+            if self._lineup_profiles:
+                allies_p = self._lineup_profiles.get("allies") or []
+                enemies_p = self._lineup_profiles.get("enemies") or []
+                prof_lines = ["【本局双方熟练度与位置画像（官方开局公开数据）】"]
+                if allies_p:
+                    prof_lines.append("己方：" + "；".join(allies_p))
+                if enemies_p:
+                    prof_lines.append("敌方：" + "；".join(enemies_p))
+                lines.append("\n".join(prof_lines))
             if self._last_direction:
                 lines.append(f"【上一条已提示方向】{self._last_direction}")
 

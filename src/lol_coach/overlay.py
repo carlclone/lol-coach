@@ -555,10 +555,21 @@ class ClickThroughOverlay:
         if self._meta_lbl:
             self._meta_lbl.configure(text=f"{advice.duration_sec:.1f}s" if advice.duration_sec > 0 else "")
 
-        rows = [
+        rows: list[tuple[str, str, str]] = []
+        if advice.swap_suggestion:
+            swap_color = (
+                "#34D399"
+                if any(k in advice.swap_suggestion for k in ("建议", "可以", "可与", "换位给"))
+                and "无需" not in advice.swap_suggestion
+                else "#38BDF8"
+            )
+            rows.append(("换位建议", swap_color, advice.swap_suggestion))
+        if advice.teammate_notes:
+            rows.append(("队友画像", "#C084FC", advice.teammate_notes))
+        rows.extend(
             (f"推荐 {idx + 1}", "#FBBF24", f"{rec.champion} — {rec.reason}")
             for idx, rec in enumerate(advice.recommendations)
-        ]
+        )
         self._set_detail_rows(rows)
         self._current_view = "champ_picks"
         self._show_and_schedule_hide(duration_sec)

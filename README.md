@@ -2,8 +2,8 @@
 
 个人自用的英雄联盟 **局前 + 局中** 实时宏观教练：
 - **局前 BP 与战术简报（官方 LCU API）**：
-  - **选人未锁阶段**：结合双方 BP、你的分路与常用英雄池（支持配置 `preferred_champions` + 自动读取 LCU 英雄熟练度），自动给出 **推荐英雄 Top 3**。
-  - **定阵 / 加载阶段（及中途启动的 0:15 兜底）**：结合双方 10 人阵容给出 **本局身份定位**、**英雄技能核心用法**、**前期(0-14m) / 中期(14-25m) / 后期(25m+) 各自任务**、**团战打法**，并自动继承到局中实时会话记忆。
+  - **进房 PLANNING 换位分析 + 选人未锁推荐**：一进选人阶段即读取官方 `isAutofilled` 标记、你自己的近期分路统计，以及所有官方可见 `puuid` 队友（单双排中的自己与双排队友，灵活/匹配中的全队）的英雄熟练度与近 20 场位置分布，自动给出 **换位建议 + 队友画像 + 推荐英雄 Top 3**（严格遵守官方排位匿名机制，不破解匿名路人）。
+  - **定阵 / 加载阶段（及中途启动的 0:15 兜底）**：结合双方 10 人阵容（进入 `InProgress` 后通过官方 `/lol-gameflow/v1/session` 自动拉取全员 10 人熟练度与位置画像并注入局中教练记忆）给出 **本局身份定位**、**英雄技能核心用法**、**前期(0-14m) / 中期(14-25m) / 后期(25m+) 各自任务**、**团战打法**，并自动继承到局中实时会话记忆。
 - **局中实时宏观分析（Live Client API + 1680×1050 全屏高清截图）**：
   - 仅读取官方本地接口 `https://127.0.0.1:2999/liveclientdata/allgamedata` + 被动截取 **1680×1050 全屏游戏画面**（同时覆盖主画面兵线/血蓝/大招状态与右下角小地图），无内存读取与注入。
   - 默认使用 **`gemini-4-hydrogen-low`**（Gemini Hydrogen Low），每局维护 1 个常驻 `agy --input-format stream-json --output-format stream-json` 会话，命中 Prompt Cache。
@@ -28,7 +28,7 @@
 编辑 [config/settings.toml](config/settings.toml)：
 - `[agy]`：默认 `model = "gemini-4-hydrogen-low"`，`http_proxy` / `https_proxy` 默认 `http://127.0.0.1:7890`。
 - `[capture]`：默认 `mode = "fullscreen"`、`jpeg_quality = 88`、`only_when_lol_foreground = true`（切屏不截桌面）。
-- `[pregame]`：`preferred_champions` 可填常玩英雄池（留空自动读取 LCU 熟练度）。
+- `[pregame]`：`preferred_champions` 可填常玩英雄池（留空自动读取 LCU 熟练度）；`preferred_positions` 可填擅长位置（留空自动从近期战绩推算）；`analyze_teammates = true` 开启官方可见队友与开局 10 人画像拉取。
 - `[overlay]`：默认 `x = 500, y = 58, width = 680`（1680×1050 顶部记分板正下方居中，LoL 需设为 **无边框模式**）。
 - `[archive]`：默认 `enabled = true`、`matches_dir = "runtime/matches"`、`archive_frames = true`（每局独立目录保存 `match.json`、`report.md` 与 `frames/` 截图）。
 - `[ui]`：默认 `host = "127.0.0.1"`、`port = 8765`、`auto_open_browser = true`（本地 Web 历史复盘与控制台地址）。

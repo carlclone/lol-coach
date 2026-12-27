@@ -30,6 +30,8 @@ from lol_coach.config import AppConfig, load_config
 from lol_coach.lcu_client import (
     ChampSelectSnapshot,
     LcuClient,
+    PlayerProfile,
+    PositionStat,
     parse_champ_select_session,
 )
 from lol_coach.overlay import ClickThroughOverlay
@@ -67,10 +69,17 @@ def _match_hotkey(key: keyboard.Key | keyboard.KeyCode | None, target_name: str)
 
 def _log_champ_picks(advice: ChampPickAdvice) -> None:
     rec_text = " | ".join(f"{r.champion}({r.reason})" for r in advice.recommendations)
+    extra_parts: list[str] = []
+    if advice.swap_suggestion:
+        extra_parts.append(f"换位:{advice.swap_suggestion}")
+    if advice.teammate_notes:
+        extra_parts.append(f"画像:{advice.teammate_notes}")
+    extra_str = f" [{' | '.join(extra_parts)}]" if extra_parts else ""
     logger.info(
-        "[局前BP推荐 %.1fs] %s => %s",
+        "[局前BP推荐 %.1fs] %s%s => %s",
         advice.duration_sec,
         advice.draft_summary,
+        extra_str,
         rec_text,
     )
 
@@ -114,6 +123,7 @@ class LiveCoachRunner:
         self._last_pick_fp = ""
         self._last_plan_fp = ""
         self._last_pick_ts = 0.0
+        self._in_game_lineup_profiles: dict[str, list[str]] | None = None
 
     def start_background(self) -> threading.Thread:
         self._start_hotkey_listener()
@@ -189,26 +199,35 @@ class LiveCoachRunner:
                     )
             return
 
-        # Stage 1: Before locking in -> Hero Recommendation
+        # Stage 1: Before locking in -> Role-Swap Analysis (PLANNING) & Hero Recommendation
         if not draft.my_pick_completed:
             fp = draft.pick_fingerprint()
             now = time.monotonic()
             has_context = bool(
-                draft.enemy_slots
-                and any(s.champion for s in draft.enemy_slots)
+                (draft.enemy_slots and any(s.champion for s in draft.enemy_slots))
                 or any(s.champion or s.intent for s in draft.ally_slots)
                 or draft.ally_bans
                 or draft.enemy_bans
             )
+            initial_trigger = self._last_pick_fp == "" and (
+                draft.has_swap_analysis_context() or has_context
+            )
             should_recommend = manual_now or (
                 fp != self._last_pick_fp
-                and (now - self._last_pick_ts) >= 8.0
-                and (draft.my_pick_in_progress or (self._last_pick_fp == "" and has_context))
+                and (
+                    initial_trigger
+                    or ((now - self._last_pick_ts) >= 8.0 and draft.my_pick_in_progress)
+                )
             )
             if should_recommend:
                 self._last_pick_fp = fp
                 self._last_pick_ts = now
-                self._overlay.show_status("正在结合当前 BP 阵容推荐英雄...", duration_sec=12.0)
+                status_msg = (
+                    "正在分析分路匹配、换位建议与 BP 预选推荐..."
+                    if (initial_trigger and not draft.my_pick_in_progress)
+                    else "正在结合当前 BP 阵容与队友画像推荐英雄..."
+                )
+                self._overlay.show_status(status_msg, duration_sec=12.0)
                 try:
                     advice = self._pregame_advisor.recommend_champions(draft)
                 except AgyAuthError as exc:
@@ -290,6 +309,7 @@ class LiveCoachRunner:
                         missed_polls = 0
                         self._last_pick_fp = ""
                         self._last_plan_fp = ""
+                        self._in_game_lineup_profiles = None
                         self._archive.finish_match(end_reason="client_disconnected")
                         self._trigger.reset()
                         self._capturer.reset()
@@ -310,7 +330,21 @@ class LiveCoachRunner:
                 self._capturer.reset()
                 # Preserve pre-game tactical plan generated during Champ Select!
                 self._session.reset_match(keep_pregame_plan=True)
+                self._in_game_lineup_profiles = None
+                if self._cfg.pregame.enabled and self._cfg.pregame.analyze_teammates:
+                    try:
+                        self._in_game_lineup_profiles = self._lcu.fetch_in_game_lineup_profiles()
+                    except Exception as exc:
+                        logger.debug("Failed to fetch in-game lineup profiles via LCU: %s", exc)
+                self._session.set_lineup_profiles(self._in_game_lineup_profiles)
                 self._archive.start_live_match(snap)
+                if self._in_game_lineup_profiles:
+                    self._archive.record_lineup_profiles(self._in_game_lineup_profiles)
+                    logger.info(
+                        "Loaded official 10-player mastery & role profiles (allies=%d, enemies=%d).",
+                        len(self._in_game_lineup_profiles.get("allies", [])),
+                        len(self._in_game_lineup_profiles.get("enemies", [])),
+                    )
                 logger.info(
                     "Match detected: %s (%s, %s, pregame_plan=%s)",
                     snap.active_champion,
@@ -331,6 +365,7 @@ class LiveCoachRunner:
                 in_game = False
                 self._last_pick_fp = ""
                 self._last_plan_fp = ""
+                self._in_game_lineup_profiles = None
                 self._archive.finish_match(end_reason="game_end", final_snapshot=snap)
                 self._trigger.reset()
                 self._capturer.reset()
@@ -352,7 +387,10 @@ class LiveCoachRunner:
                     and not self._session.has_pregame_plan()
                 ):
                     try:
-                        plan = self._pregame_advisor.generate_plan_from_live(snap)
+                        plan = self._pregame_advisor.generate_plan_from_live(
+                            snap,
+                            lineup_profiles=self._in_game_lineup_profiles,
+                        )
                         if not plan.raw_error and plan.role_identity:
                             _log_pregame_plan(plan, snap.active_champion)
                             self._archive.record_pregame_plan(
@@ -454,16 +492,51 @@ def _sample_mock_champ_select(finalized: bool = False) -> ChampSelectSnapshot:
         "timer": {"phase": "FINALIZATION" if finalized else "BAN_PICK"},
         "bans": {"myTeamBans": [157, 7], "theirTeamBans": [517]},
         "myTeam": [
-            {"cellId": 0, "assignedPosition": "top", "championId": 266, "championPickIntent": 0},
-            {"cellId": 1, "assignedPosition": "jungle", "championId": 234, "championPickIntent": 0},
+            {
+                "cellId": 0,
+                "assignedPosition": "top",
+                "championId": 266,
+                "championPickIntent": 0,
+                "nameVisibilityType": "HIDDEN",
+                "puuid": "",
+                "isAutofilled": False,
+            },
+            {
+                "cellId": 1,
+                "assignedPosition": "jungle",
+                "championId": 234,
+                "championPickIntent": 0,
+                "nameVisibilityType": "VISIBLE",
+                "puuid": "duo-jg-puuid",
+                "isAutofilled": True,
+            },
             {
                 "cellId": 2,
                 "assignedPosition": "middle",
                 "championId": 103 if finalized else 0,
                 "championPickIntent": 103,
+                "nameVisibilityType": "VISIBLE",
+                "puuid": "local-mid-puuid",
+                "isAutofilled": False,
             },
-            {"cellId": 3, "assignedPosition": "bottom", "championId": 145 if finalized else 0, "championPickIntent": 145},
-            {"cellId": 4, "assignedPosition": "utility", "championId": 111, "championPickIntent": 0},
+            {
+                "cellId": 3,
+                "assignedPosition": "bottom",
+                "championId": 145 if finalized else 0,
+                "championPickIntent": 145,
+                "nameVisibilityType": "HIDDEN",
+                "puuid": "",
+                "isAutofilled": False,
+            },
+            {
+                "cellId": 4,
+                "assignedPosition": "utility",
+                "championId": 111,
+                "championPickIntent": 0,
+                "nameVisibilityType": "HIDDEN",
+                "puuid": "",
+                "isAutofilled": True,
+            },
         ],
         "theirTeam": [
             {"cellId": 5, "assignedPosition": "top", "championId": 58, "championPickIntent": 0},
@@ -490,11 +563,31 @@ def _sample_mock_champ_select(finalized: bool = False) -> ChampSelectSnapshot:
             ]
         ],
     }
+    mock_profiles = {
+        "local-mid-puuid": PlayerProfile(
+            puuid="local-mid-puuid",
+            top_mastery=[("阿狸", 12, 215000), ("辛德拉", 8, 118000), ("李青", 7, 92000)],
+            mastery_by_champ={"阿狸": (12, 215000), "辛德拉": (8, 118000), "李青": (7, 92000)},
+            recent_positions=[PositionStat("middle", 12, 8), PositionStat("jungle", 5, 3)],
+            recent_games=17,
+            recent_wins=11,
+        ),
+        "duo-jg-puuid": PlayerProfile(
+            puuid="duo-jg-puuid",
+            top_mastery=[("奥莉安娜", 10, 165000), ("辛德拉", 8, 102000), ("佛耶戈", 4, 18000)],
+            mastery_by_champ={"奥莉安娜": (10, 165000), "辛德拉": (8, 102000), "佛耶戈": (4, 18000)},
+            recent_positions=[PositionStat("middle", 14, 9), PositionStat("top", 4, 2)],
+            recent_games=18,
+            recent_wins=11,
+        ),
+    }
     return parse_champ_select_session(
         raw_session=raw,
         champ_map=champ_map,
         preferred_pool=["阿狸", "辛德拉", "奥莉安娜", "岩雀"],
         mastery_pool=["阿狸", "辛德拉", "维克托"],
+        profiles=mock_profiles,
+        local_puuid="local-mid-puuid",
     )
 
 
@@ -699,6 +792,8 @@ def _cmd_preview_overlay(cfg: AppConfig, seconds: float) -> int:
         overlay.show_champ_picks(
             ChampPickAdvice(
                 draft_summary="我方已有剑魔+佛耶戈+泰坦，缺稳定AP先手与游走节奏",
+                swap_suggestion="可与打野换位：打野双排队友主玩中单且被补位，你次玩打野胜率60%",
+                teammate_notes="打野(佛耶戈低熟练/补位)，辅助匿名但被官方标记补位",
                 recommendations=[
                     ChampRecommendation("阿狸", "配泰坦/佛耶戈秒人极强，打发条有推线游走权"),
                     ChampRecommendation("辛德拉", "补足高爆发AP，中后期稳定先手压制金克丝"),
@@ -783,6 +878,8 @@ def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: b
         else:
             pick_advice = ChampPickAdvice(
                 draft_summary="我方缺稳定AP输出与先手跟进，敌方中野前期偏强势",
+                swap_suggestion="建议考虑与打野换位：双排打野主玩中单且本局补位，你次玩打野",
+                teammate_notes="打野佛耶戈低熟练(1.8万)且补位；辅助匿名但有官方补位标记",
                 recommendations=[
                     ChampRecommendation("阿狸", "配泰坦佛耶戈抓单强，6级防盲僧抓人很稳"),
                     ChampRecommendation("辛德拉", "高爆发AP补足伤害，中后期压制敌方后排"),
@@ -791,6 +888,10 @@ def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: b
             )
         print(f"=== 局前 BP 推荐（{pick_advice.duration_sec:.1f}s）===")
         print(f"阵容缺口：{pick_advice.draft_summary}")
+        if pick_advice.swap_suggestion:
+            print(f"换位建议：{pick_advice.swap_suggestion}")
+        if pick_advice.teammate_notes:
+            print(f"队友画像：{pick_advice.teammate_notes}")
         for idx, rec in enumerate(pick_advice.recommendations, 1):
             print(f"  {idx}. {rec.champion} — {rec.reason}")
 

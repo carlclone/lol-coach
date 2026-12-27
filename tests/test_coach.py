@@ -32,7 +32,14 @@ from lol_coach.config import (
     load_config,
     save_config_updates,
 )
-from lol_coach.lcu_client import _discover_from_ux_logs
+from lol_coach.lcu_client import (
+    PlayerProfile,
+    PositionStat,
+    _discover_from_ux_logs,
+    build_player_profile,
+    parse_champ_select_session,
+    parse_gameflow_lineup,
+)
 from lol_coach.main import _sample_mock_champ_select, _sample_mock_raw_game_data
 from lol_coach.overlay import ClickThroughOverlay
 from lol_coach.trigger import EventTrigger
@@ -56,6 +63,8 @@ def test_load_default_config_for_1680x1050_and_proxy() -> None:
     assert cfg.agy.schema_path.exists()
     assert cfg.agy.champ_pick_schema_path.exists()
     assert cfg.agy.pregame_plan_schema_path.exists()
+    assert cfg.pregame.analyze_teammates is True
+    assert cfg.pregame.teammate_recent_matches == 20
     assert cfg.archive.enabled is True
     assert cfg.archive.archive_frames is True
     assert cfg.archive.matches_dir.name == "matches"
@@ -111,6 +120,8 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
 
     fake_pick_json = {
         "draft_summary": "缺稳定AP先手与游走节奏",
+        "swap_suggestion": "建议与打野换位：双排打野主玩中单且被补位，你次玩打野",
+        "teammate_notes": "打野佛耶戈低熟练且补位；辅助匿名但被标记补位",
         "recommendations": [
             {"champion": "阿狸", "reason": "配佛耶戈泰坦抓单极强"},
             {"champion": "岩雀", "reason": "限制盲僧鳄鱼突进"},
@@ -120,6 +131,8 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
         advice = advisor.recommend_champions(_sample_mock_champ_select(finalized=False))
     assert len(advice.recommendations) == 2
     assert advice.recommendations[0].champion == "阿狸"
+    assert "与打野换位" in advice.swap_suggestion
+    assert "补位" in advice.teammate_notes
 
     fake_plan_json = {
         "role_identity": "中期节奏发动机与侧翼抓单核心",
@@ -136,10 +149,16 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
     assert "留一段R" in plan.skill_tips
     assert "金克丝" in plan.teamfight_plan
 
-    # Hand off pre-game plan into in-game session and preserve across reset_match(keep_pregame_plan=True)
+    # Hand off pre-game plan & 10-player profiles into in-game session and preserve across reset_match(keep_pregame_plan=True)
     session = AgyCoachSession(cfg.agy, cwd=tmp_path)
     session.set_pregame_plan(plan)
     session.reset_match(keep_pregame_plan=True)
+    session.set_lineup_profiles(
+        {
+            "allies": ["上单:亚托克斯 — 位置匹配:主玩 | 高熟练池:亚托克斯(28.0万)"],
+            "enemies": ["打野:李青 — 位置匹配:疑似补位 | 近期主玩:辅助(12场58%)"],
+        }
+    )
     assert session.has_pregame_plan()
 
     snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
@@ -153,6 +172,8 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
     assert "身份定位：中期节奏发动机与侧翼抓单核心" in prompt
     assert "技能核心：W加速拉扯接R贴脸保E命中，始终留一段R防盲僧踢回" in prompt
     assert "团战打法：等前排吃发条大招后再R进场盯金克丝，防盲僧踢回" in prompt
+    assert "双方熟练度与位置画像" in prompt
+    assert "李青 — 位置匹配:疑似补位" in prompt
 
 
 def test_trigger_opening_objective_cooldown_and_manual() -> None:
@@ -328,6 +349,8 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
     draft_pick = _sample_mock_champ_select(finalized=False)
     advice = ChampPickAdvice(
         draft_summary="缺稳定AP先手与游走节奏",
+        swap_suggestion="建议与打野换位：双排打野主玩中单且本局补位",
+        teammate_notes="打野佛耶戈低熟练且补位；辅助匿名但标记补位",
         recommendations=[
             ChampRecommendation("阿狸", "配佛耶戈泰坦抓单强"),
             ChampRecommendation("岩雀", "限制盲僧突进"),
@@ -359,6 +382,12 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
     live_dir = mgr.start_live_match(snap)
     assert live_dir is not None
     assert live_dir.name.endswith("_Ahri_CLASSIC")
+    mgr.record_lineup_profiles(
+        {
+            "allies": ["中单:阿狸(我) — 位置匹配:主玩 | 近期主玩:中单(12场67%)"],
+            "enemies": ["打野:李青 — 位置匹配:疑似补位 | 近期主玩:辅助(10场50%)"],
+        }
+    )
 
     # 4. In-game analyses: notified with screenshot + silent without screenshot + error
     src_frame = generate_mock_screen(tmp_path / "live_frames" / "screen_t0740_12345.jpg")
@@ -445,6 +474,8 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
     assert "# 对局分析记录：Ahri（中单 · CLASSIC）" in md
     assert "胜利 (Win)" in md
     assert "## 局前 BP 英雄推荐" in md
+    assert "换位建议" in md
+    assert "双方熟练度与位置画像" in md
     assert "## 局前战术简报" in md
     assert "推完中线立刻抢小龙河道视野" in md
     assert "静默未弹窗" in md
@@ -478,6 +509,161 @@ def test_match_archive_dodged_pregame_and_midgame_interrupt(tmp_path: Path) -> N
     interrupted_data = json.loads((closed_dir / "match.json").read_text(encoding="utf-8"))
     assert interrupted_data["status"] == "interrupted"
     assert interrupted_data["final_summary"]["me"]["kills"] == 4
+
+
+def test_build_player_profile_filters_aram_remake_and_computes_role_fit() -> None:
+    champ_map = {103: "阿狸", 64: "李青", 234: "佛耶戈"}
+    masteries = [
+        {"championId": 103, "championLevel": 12, "championPoints": 215000},
+        {"championId": 64, "championLevel": 3, "championPoints": 11200},
+    ]
+    match_history = {
+        "games": {
+            "games": [
+                # 4 mid wins + 1 mid loss (CLASSIC)
+                *[
+                    {
+                        "gameMode": "CLASSIC",
+                        "mapId": 11,
+                        "gameDuration": 1600,
+                        "participants": [
+                            {"championId": 103, "stats": {"win": i < 4}, "timeline": {"lane": "MIDDLE", "role": "SOLO"}}
+                        ],
+                    }
+                    for i in range(5)
+                ],
+                # 2 support games (BOTTOM + DUO_SUPPORT)
+                *[
+                    {
+                        "gameMode": "CLASSIC",
+                        "mapId": 11,
+                        "gameDuration": 1500,
+                        "participants": [
+                            {
+                                "championId": 103,
+                                "stats": {"win": True},
+                                "timeline": {"lane": "BOTTOM", "role": "DUO_SUPPORT"},
+                            }
+                        ],
+                    }
+                    for _ in range(2)
+                ],
+                # ARAM game -> must be ignored for SR lane stats
+                {
+                    "gameMode": "ARAM",
+                    "mapId": 12,
+                    "gameDuration": 1000,
+                    "participants": [
+                        {"championId": 64, "stats": {"win": False}, "timeline": {"lane": "JUNGLE", "role": "NONE"}}
+                    ],
+                },
+                # 3-minute remake -> must be ignored
+                {
+                    "gameMode": "CLASSIC",
+                    "mapId": 11,
+                    "gameDuration": 180,
+                    "participants": [
+                        {"championId": 64, "stats": {"win": False}, "timeline": {"lane": "JUNGLE", "role": "NONE"}}
+                    ],
+                },
+            ]
+        }
+    }
+
+    prof = build_player_profile("test-puuid", masteries, match_history, champ_map)
+    assert prof.recent_games == 7
+    assert prof.primary_positions() == ["middle", "utility"]
+    assert prof.position_fit("middle") == "主玩"
+    assert prof.position_fit("utility") == "次玩"
+    assert prof.position_fit("jungle") == "疑似补位"
+    assert "绝活" in prof.champion_mastery_label("阿狸")
+    assert "低熟练" in prof.champion_mastery_label("李青")
+    assert "无熟练度记录" in prof.champion_mastery_label("佛耶戈")
+    summary = prof.to_compact_summary(assigned_pos="jungle", target_champ="李青")
+    assert "位置匹配:疑似补位" in summary
+    assert "中单(5场80%)" in summary
+
+
+def test_champ_select_respects_hidden_anonymity_and_planning_swap_context() -> None:
+    champ_map = {103: "阿狸", 234: "佛耶戈"}
+    raw = {
+        "localPlayerCellId": 1,
+        "timer": {"phase": "PLANNING"},
+        "bans": {"myTeamBans": [], "theirTeamBans": []},
+        "myTeam": [
+            {
+                "cellId": 0,
+                "assignedPosition": "top",
+                "championId": 0,
+                "championPickIntent": 0,
+                "nameVisibilityType": "HIDDEN",
+                "puuid": "should-never-be-used-when-hidden",
+                "obfuscatedPuuid": "opaque-token",
+                "isAutofilled": True,
+            },
+            {
+                "cellId": 1,
+                "assignedPosition": "jungle",
+                "championId": 0,
+                "championPickIntent": 0,
+                "nameVisibilityType": "VISIBLE",
+                "puuid": "me-puuid",
+                "isAutofilled": True,
+            },
+        ],
+        "theirTeam": [],
+        "actions": [],
+    }
+    me_prof = PlayerProfile(
+        puuid="me-puuid",
+        top_mastery=[("阿狸", 10, 180000)],
+        mastery_by_champ={"阿狸": (10, 180000)},
+        recent_positions=[PositionStat("middle", 12, 8)],
+        recent_games=12,
+        recent_wins=8,
+    )
+    snap = parse_champ_select_session(
+        raw_session=raw,
+        champ_map=champ_map,
+        profiles={"me-puuid": me_prof, "should-never-be-used-when-hidden": me_prof},
+        local_puuid="me-puuid",
+    )
+    # Hidden teammate's puuid/profile MUST NOT be populated, while official isAutofilled is preserved
+    hidden_slot = snap.ally_slots[0]
+    assert hidden_slot.puuid == ""
+    assert hidden_slot.profile is None
+    assert hidden_slot.is_autofilled is True
+
+    # Even in PLANNING with 0 picks/bans, swap analysis context is ready
+    assert snap.has_swap_analysis_context() is True
+    assert snap.my_is_autofilled is True
+    assert snap.my_preferred_positions == ["middle"]
+    compact = snap.to_compact_dict()
+    assert compact["my_position_fit"] == "疑似补位"
+    assert any("匿名路人,官方标记补位" in line for line in compact["ally_profiles"])
+
+
+def test_parse_gameflow_lineup_resolves_all_10_players_and_sides() -> None:
+    champ_map = {103: "阿狸", 64: "李青", 266: "亚托克斯", 58: "雷克顿"}
+    raw_gf = {
+        "gameData": {
+            "playerChampionSelections": [
+                {"puuid": "p-enemy-1", "championId": 58},
+                {"puuid": "p-ally-me", "championId": 103},
+            ],
+            "teamOne": [
+                {"puuid": "p-enemy-1", "championId": 0, "selectedPosition": "TOP"},
+                {"puuid": "p-enemy-2", "championId": 64, "selectedPosition": "JUNGLE"},
+            ],
+            "teamTwo": [
+                {"puuid": "p-ally-me", "championId": 0, "selectedPosition": "MIDDLE"},
+                {"puuid": "p-ally-2", "championId": 266, "selectedPosition": "TOP"},
+            ],
+        }
+    }
+    allies, enemies = parse_gameflow_lineup(raw_gf, local_puuid="p-ally-me", champ_map=champ_map)
+    assert [m["champion"] for m in allies] == ["阿狸", "亚托克斯"]
+    assert [m["champion"] for m in enemies] == ["雷克顿", "李青"]
 
 
 def test_archive_query_helpers_and_path_traversal_guard(tmp_path: Path) -> None:

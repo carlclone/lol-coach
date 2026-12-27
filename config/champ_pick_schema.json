@@ -5,6 +5,14 @@
       "type": "string",
       "description": "One concise Chinese sentence summarizing current draft needs (e.g. 缺前排开团或AP伤害), <= 32 chars."
     },
+    "swap_suggestion": {
+      "type": "string",
+      "description": "Concise Chinese role-swap advice based on assigned positions, autofill flags, and visible teammates' recent roles (e.g. 建议与打野换位：你主玩中单，打野疑似补位且主玩上单；or 无需换位：当前分路匹配良好), <= 42 chars."
+    },
+    "teammate_notes": {
+      "type": "string",
+      "description": "Brief Chinese scouting note on visible teammates' high-mastery mains, autofill alerts, or first-time picks; empty string if no notable signal, <= 48 chars."
+    },
     "recommendations": {
       "type": "array",
       "minItems": 2,
@@ -18,12 +26,12 @@
           },
           "reason": {
             "type": "string",
-            "description": "Concise reason combining matchup counter and team synergy, <= 28 chars."
+            "description": "Concise reason combining matchup counter, team synergy, and teammate profile, <= 28 chars."
           }
         },
         "required": ["champion", "reason"]
       }
     }
   },
-  "required": ["draft_summary", "recommendations"]
+  "required": ["draft_summary", "swap_suggestion", "teammate_notes", "recommendations"]
 }
