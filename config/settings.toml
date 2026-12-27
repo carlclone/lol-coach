@@ -25,6 +25,15 @@ alpha = 0.88
 display_seconds = 25.0
 # Pre-game card stays visible longer while reading draft / loading screen
 pregame_display_seconds = 75.0
+# Auto-hide fallback duration when you manually toggle the tactical + history panel in-game
+plan_toggle_display_seconds = 20.0
+# Max number of recent in-game macro analyses displayed in the toggleable history list
+history_max_items = 8
+# Tiny non-focus-stealing clickable pill to toggle the tactical + history list anytime in-game
+plan_button_enabled = true
+plan_button_x = 1588
+plan_button_y = 36
+plan_button_alpha = 0.82
 font_family = "Microsoft YaHei UI"
 # Show subtle "分析局势中..." status when you manually trigger with hotkey
 show_manual_thinking = true
@@ -70,6 +79,8 @@ periodic_fallback_sec = 60.0
 objective_lead_sec = 50
 # Manual instant callout hotkey (bypasses cooldown). Examples: "f8", "f9", "scroll_lock"
 hotkey = "f8"
+# Toggle the pre-game tactical briefing card on/off anytime during a match (empty to disable)
+plan_hotkey = "f7"
 # Initial objective spawn times in seconds (adjust if Riot season timers change)
 first_dragon_sec = 300
 first_grubs_sec = 360

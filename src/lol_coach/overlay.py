@@ -6,7 +6,7 @@ import logging
 import queue
 import sys
 import tkinter as tk
-from typing import Literal
+from typing import Any, Literal
 
 from lol_coach.agy_bridge import ChampPickAdvice, CoachDecision, PreGamePlan
 from lol_coach.config import OverlayConfig
@@ -33,8 +33,26 @@ URGENCY_COLORS = {
 
 
 @dataclass(slots=True)
+class _HistoryEntry:
+    game_time: str
+    urgency: str
+    next_objective: str
+    direction: str
+    reason: str
+
+
+@dataclass(slots=True)
 class _OverlayCommand:
-    kind: Literal["decision", "status", "champ_picks", "pregame_plan", "hide", "stop"]
+    kind: Literal[
+        "decision",
+        "status",
+        "champ_picks",
+        "pregame_plan",
+        "toggle_history",
+        "clear_history",
+        "hide",
+        "stop",
+    ]
     decision: CoachDecision | None = None
     champ_picks: ChampPickAdvice | None = None
     pregame_plan: PreGamePlan | None = None
@@ -47,8 +65,9 @@ class _OverlayCommand:
 class ClickThroughOverlay:
     """Borderless, always-on-top, click-through floating overlay for pre-game cards & in-game macro bar."""
 
-    def __init__(self, cfg: OverlayConfig) -> None:
+    def __init__(self, cfg: OverlayConfig, plan_hotkey: str = "f7") -> None:
         self._cfg = cfg
+        self._plan_hotkey = plan_hotkey.strip().upper()
         self._cmd_q: queue.Queue[_OverlayCommand] = queue.Queue()
         self._root: tk.Tk | None = None
         self._hide_after_id: str | None = None
@@ -58,6 +77,16 @@ class ClickThroughOverlay:
         self._reason_lbl: tk.Label | None = None
         self._meta_lbl: tk.Label | None = None
         self._detail_frame: tk.Frame | None = None
+        self._plan_btn_win: tk.Toplevel | None = None
+        self._plan_btn_frame: tk.Frame | None = None
+        self._plan_btn_lbl: tk.Label | None = None
+        self._saved_plan: PreGamePlan | None = None
+        self._saved_plan_champion: str = ""
+        self._decision_history: list[_HistoryEntry] = []
+        self._current_view: Literal[
+            "none", "decision", "status", "champ_picks", "pregame_plan", "history_panel"
+        ] = "none"
+        self._is_visible: bool = False
 
     def show_decision(self, decision: CoachDecision, game_time: str) -> None:
         self._cmd_q.put(
@@ -92,6 +121,22 @@ class ClickThroughOverlay:
                 duration_sec=duration_sec if duration_sec is not None else self._cfg.pregame_display_seconds,
             )
         )
+
+    def toggle_history_panel(self) -> None:
+        """Toggle visibility of the match tactical briefing + historical analyses list."""
+        self._cmd_q.put(_OverlayCommand(kind="toggle_history"))
+
+    def toggle_pregame_plan(self) -> None:
+        """Alias for toggle_history_panel()."""
+        self.toggle_history_panel()
+
+    def clear_match_history(self) -> None:
+        """Clear cached tactical briefing & in-game history and hide the corner toggle pill."""
+        self._cmd_q.put(_OverlayCommand(kind="clear_history"))
+
+    def clear_pregame_plan(self) -> None:
+        """Alias for clear_match_history()."""
+        self.clear_match_history()
 
     def show_status(self, text: str, duration_sec: float = 4.0) -> None:
         self._cmd_q.put(
@@ -193,17 +238,141 @@ class ClickThroughOverlay:
         root.update_idletasks()
         self._apply_win32_click_through(root)
 
+        if self._cfg.plan_button_enabled:
+            self._create_plan_button(root)
+
         root.withdraw()
+        self._is_visible = False
         root.after(80, self._poll_commands)
         try:
             root.mainloop()
         except KeyboardInterrupt:
             pass
         finally:
+            if self._plan_btn_win is not None:
+                try:
+                    self._plan_btn_win.destroy()
+                except tk.TclError:
+                    pass
+                self._plan_btn_win = None
             try:
                 root.destroy()
             except tk.TclError:
                 pass
+
+    def _create_plan_button(self, root: tk.Tk) -> None:
+        """Create a tiny clickable non-activating pill to toggle the tactical briefing in-game."""
+        btn_win = tk.Toplevel(root)
+        btn_win.title("LoL Coach Plan Button")
+        btn_win.overrideredirect(True)
+        btn_win.attributes("-topmost", True)
+        btn_win.attributes("-alpha", self._cfg.plan_button_alpha)
+        btn_win.configure(bg="#A855F7")
+
+        inner = tk.Frame(btn_win, bg="#1E1038", padx=8, pady=3, cursor="hand2")
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        lbl = tk.Label(
+            inner,
+            text=self._plan_button_text(expanded=False),
+            bg="#1E1038",
+            fg="#E9D5FF",
+            font=(self._cfg.font_family, 8, "bold"),
+            cursor="hand2",
+        )
+        lbl.pack()
+
+        def _on_click(_event: tk.Event[Any]) -> str:
+            self._toggle_history_panel()
+            return "break"
+
+        def _on_enter(_event: tk.Event[Any]) -> None:
+            is_open = self._is_history_currently_open()
+            hover_bg = "#4C1D95" if is_open else "#2E1065"
+            inner.configure(bg=hover_bg)
+            lbl.configure(bg=hover_bg, fg="#FFFFFF")
+
+        def _on_leave(_event: tk.Event[Any]) -> None:
+            self._refresh_plan_button_style()
+
+        for widget in (btn_win, inner, lbl):
+            widget.bind("<Button-1>", _on_click)
+            widget.bind("<Enter>", _on_enter)
+            widget.bind("<Leave>", _on_leave)
+
+        btn_win.update_idletasks()
+        btn_win.geometry(f"+{self._cfg.plan_button_x}+{self._cfg.plan_button_y}")
+        self._apply_win32_noactivate(btn_win)
+        btn_win.withdraw()
+
+        self._plan_btn_win = btn_win
+        self._plan_btn_frame = inner
+        self._plan_btn_lbl = lbl
+
+    def _has_history_content(self) -> bool:
+        return self._saved_plan is not None or bool(self._decision_history)
+
+    def _plan_button_text(self, expanded: bool) -> str:
+        if expanded:
+            prefix = "收起战报"
+        else:
+            count = len(self._decision_history)
+            prefix = f"战报({count})" if count > 0 else "战报"
+        if self._plan_hotkey:
+            return f"{prefix} {self._plan_hotkey}"
+        return prefix
+
+    def _is_history_currently_open(self) -> bool:
+        return self._is_visible and self._current_view in {"history_panel", "pregame_plan"}
+
+    def _refresh_plan_button_style(self) -> None:
+        if self._plan_btn_win is None or self._plan_btn_frame is None or self._plan_btn_lbl is None:
+            return
+        if not self._has_history_content():
+            self._plan_btn_win.withdraw()
+            return
+
+        expanded = self._is_history_currently_open()
+        border_col = "#C084FC" if expanded else "#7E22CE"
+        bg_col = "#3B1764" if expanded else "#1E1038"
+        fg_col = "#F5F3FF" if expanded else "#DDD6FE"
+
+        self._plan_btn_win.configure(bg=border_col)
+        self._plan_btn_frame.configure(bg=bg_col)
+        self._plan_btn_lbl.configure(
+            text=self._plan_button_text(expanded=expanded),
+            bg=bg_col,
+            fg=fg_col,
+        )
+        self._plan_btn_win.update_idletasks()
+        btn_w = max(1, self._plan_btn_win.winfo_reqwidth())
+        screen_w = self._plan_btn_win.winfo_screenwidth()
+        x_pos = min(self._cfg.plan_button_x, max(0, screen_w - btn_w - 8))
+        self._plan_btn_win.geometry(f"+{x_pos}+{self._cfg.plan_button_y}")
+        self._plan_btn_win.deiconify()
+        self._plan_btn_win.attributes("-topmost", True)
+        self._apply_win32_noactivate(self._plan_btn_win)
+
+    def _apply_win32_noactivate(self, win: tk.Misc) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            new_style = (ex_style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_TRANSPARENT
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+            user32.SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        except Exception as exc:
+            logger.warning("Failed to enable Win32 no-activate style on plan button: %s", exc)
 
     def _apply_win32_click_through(self, root: tk.Tk) -> None:
         if sys.platform != "win32":
@@ -232,6 +401,41 @@ class ClickThroughOverlay:
         except Exception as exc:
             logger.warning("Failed to enable Win32 click-through style: %s", exc)
 
+    def _hide_main_window(self) -> None:
+        self._cancel_hide_timer()
+        self._is_visible = False
+        self._current_view = "none"
+        if self._root is not None:
+            self._root.withdraw()
+        self._refresh_plan_button_style()
+
+    def _record_decision(self, decision: CoachDecision, game_time: str) -> None:
+        if not decision.direction:
+            return
+        entry = _HistoryEntry(
+            game_time=game_time or "--:--",
+            urgency=decision.urgency,
+            next_objective=decision.next_objective,
+            direction=decision.direction,
+            reason=decision.reason,
+        )
+        self._decision_history.insert(0, entry)
+        max_items = max(1, int(self._cfg.history_max_items))
+        if len(self._decision_history) > max_items:
+            del self._decision_history[max_items:]
+
+    def _toggle_history_panel(self) -> None:
+        if not self._has_history_content():
+            self._render_status(
+                "当前暂无本局战术或历史分析（进入选人/对局后自动收录）",
+                duration_sec=3.5,
+            )
+            return
+        if self._is_history_currently_open():
+            self._hide_main_window()
+            return
+        self._render_history_panel(duration_sec=self._cfg.plan_toggle_display_seconds)
+
     def _poll_commands(self) -> None:
         root = self._root
         if root is None:
@@ -243,15 +447,27 @@ class ClickThroughOverlay:
                     root.quit()
                     return
                 if cmd.kind == "hide":
-                    self._cancel_hide_timer()
-                    root.withdraw()
+                    self._hide_main_window()
+                elif cmd.kind == "clear_history":
+                    self._saved_plan = None
+                    self._saved_plan_champion = ""
+                    self._decision_history.clear()
+                    if self._current_view in {"pregame_plan", "history_panel"}:
+                        self._hide_main_window()
+                    else:
+                        self._refresh_plan_button_style()
+                elif cmd.kind == "toggle_history":
+                    self._toggle_history_panel()
                 elif cmd.kind == "status":
                     self._render_status(cmd.status_text, cmd.duration_sec)
                 elif cmd.kind == "decision" and cmd.decision is not None:
+                    self._record_decision(cmd.decision, cmd.game_time)
                     self._render_decision(cmd.decision, cmd.game_time, cmd.duration_sec)
                 elif cmd.kind == "champ_picks" and cmd.champ_picks is not None:
                     self._render_champ_picks(cmd.champ_picks, cmd.duration_sec)
                 elif cmd.kind == "pregame_plan" and cmd.pregame_plan is not None:
+                    self._saved_plan = cmd.pregame_plan
+                    self._saved_plan_champion = cmd.champion
                     self._render_pregame_plan(cmd.pregame_plan, cmd.champion, cmd.duration_sec)
         except queue.Empty:
             pass
@@ -321,6 +537,7 @@ class ClickThroughOverlay:
             ]
             self._meta_lbl.configure(text=" · ".join(meta_parts))
 
+        self._current_view = "decision"
         self._show_and_schedule_hide(duration_sec)
 
     def _render_champ_picks(self, advice: ChampPickAdvice, duration_sec: float) -> None:
@@ -343,6 +560,7 @@ class ClickThroughOverlay:
             for idx, rec in enumerate(advice.recommendations)
         ]
         self._set_detail_rows(rows)
+        self._current_view = "champ_picks"
         self._show_and_schedule_hide(duration_sec)
 
     def _render_pregame_plan(self, plan: PreGamePlan, champion: str, duration_sec: float) -> None:
@@ -357,7 +575,17 @@ class ClickThroughOverlay:
                 fg="#F8FAFC",
             )
         if self._reason_lbl:
-            self._reason_lbl.configure(text="已同步至局中实时教练记忆 · 进入对局后自动切换为极简文字条")
+            hint_parts: list[str] = []
+            if self._plan_hotkey:
+                hint_parts.append(f"按 {self._plan_hotkey}")
+            if self._cfg.plan_button_enabled:
+                hint_parts.append("点右上角 [战报]")
+            toggle_hint = "或".join(hint_parts)
+            if toggle_hint:
+                sub_text = f"局中随时{toggle_hint}呼出战术与历史分析列表 · 已同步至教练记忆"
+            else:
+                sub_text = "已同步至局中实时教练记忆 · 进入对局后自动切换为极简文字条"
+            self._reason_lbl.configure(text=sub_text)
         if self._meta_lbl:
             self._meta_lbl.configure(text=f"{plan.duration_sec:.1f}s" if plan.duration_sec > 0 else "")
 
@@ -369,6 +597,166 @@ class ClickThroughOverlay:
                 ("团战打法", "#FB7185", plan.teamfight_plan),
             ]
         )
+        self._current_view = "pregame_plan"
+        self._show_and_schedule_hide(duration_sec)
+
+    def _render_history_panel(self, duration_sec: float) -> None:
+        """Render combined pinned pre-game tactical briefing + newest-first in-game analysis list."""
+        plan = self._saved_plan
+        champion = self._saved_plan_champion
+        history = self._decision_history
+
+        if self._accent_bar:
+            self._accent_bar.configure(bg="#A855F7")
+        if self._badge_lbl:
+            badge_txt = f"本局战报 · {champion}" if champion else "本局战报"
+            self._badge_lbl.configure(text=badge_txt, bg="#2E1065", fg="#E9D5FF")
+        if self._direction_lbl:
+            if plan and plan.role_identity:
+                self._direction_lbl.configure(
+                    text=f"身份定位：{plan.role_identity}",
+                    fg="#F8FAFC",
+                )
+            else:
+                self._direction_lbl.configure(
+                    text=f"局中历史分析（共 {len(history)} 条，最新在前）",
+                    fg="#F8FAFC",
+                )
+        if self._reason_lbl:
+            hint_parts: list[str] = []
+            if self._plan_hotkey:
+                hint_parts.append(f"再按 {self._plan_hotkey}")
+            if self._cfg.plan_button_enabled:
+                hint_parts.append("点右上角 [收起战报]")
+            close_hint = "或".join(hint_parts) or "稍后"
+            auto_hint = f"{int(duration_sec)}s 后自动收起" if duration_sec > 0 else "手动收起"
+            self._reason_lbl.configure(text=f"{close_hint}立即收起 · {auto_hint} · 鼠标穿透不挡操作")
+        if self._meta_lbl:
+            self._meta_lbl.configure(text=f"历史 {len(history)} 条")
+
+        if self._detail_frame is not None:
+            self._clear_details()
+            wrap = max(280, self._cfg.width - 135)
+
+            # Section 1: Pinned Pre-game Tactical Plan (if available)
+            if plan is not None:
+                for tag, tag_fg, body in (
+                    ("前期 0-14m", "#38BDF8", plan.early_game),
+                    ("中期 14-25m", "#34D399", plan.mid_game),
+                    ("后期 25m+", "#FBBF24", plan.late_game),
+                    ("团战打法", "#FB7185", plan.teamfight_plan),
+                ):
+                    if not body:
+                        continue
+                    row = tk.Frame(self._detail_frame, bg="#0B1220")
+                    row.pack(fill="x", anchor="w", pady=(2, 0))
+                    tk.Label(
+                        row,
+                        text=tag,
+                        bg="#132036",
+                        fg=tag_fg,
+                        font=(self._cfg.font_family, 8, "bold"),
+                        padx=5,
+                        pady=1,
+                        width=10,
+                        anchor="center",
+                    ).pack(side="left", padx=(0, 8), anchor="n")
+                    tk.Label(
+                        row,
+                        text=body,
+                        bg="#0B1220",
+                        fg="#E2E8F0",
+                        font=(self._cfg.font_family, 9),
+                        anchor="w",
+                        justify="left",
+                        wraplength=wrap,
+                    ).pack(side="left", fill="x", expand=True)
+
+            # Divider + Section 2: Historical In-game Macro Analyses (newest first)
+            divider = tk.Frame(self._detail_frame, bg="#1E2D45", height=1)
+            divider.pack(fill="x", pady=(6, 4))
+
+            sec_hdr = tk.Label(
+                self._detail_frame,
+                text=f"局中历史分析（最新在前 · 最近 {len(history)} 条）",
+                bg="#0B1220",
+                fg="#94A3B8",
+                font=(self._cfg.font_family, 8, "bold"),
+                anchor="w",
+            )
+            sec_hdr.pack(fill="x", anchor="w", pady=(0, 3))
+
+            if not history:
+                tk.Label(
+                    self._detail_frame,
+                    text="暂无局中分析记录，对局中触发决策或按 F8 后会自动收录于此",
+                    bg="#0B1220",
+                    fg="#64748B",
+                    font=(self._cfg.font_family, 8),
+                    anchor="w",
+                ).pack(fill="x", anchor="w", pady=(1, 2))
+            else:
+                hist_wrap = max(260, self._cfg.width - 145)
+                for idx, item in enumerate(history):
+                    accent_hex, badge_bg, badge_fg = URGENCY_COLORS.get(
+                        item.urgency, URGENCY_COLORS["medium"]
+                    )
+                    item_bg = "#101B2E" if idx == 0 else "#0D1626"
+                    card = tk.Frame(self._detail_frame, bg=item_bg, padx=6, pady=4)
+                    card.pack(fill="x", anchor="w", pady=(0, 3))
+
+                    tk.Frame(card, bg=accent_hex, width=3).pack(side="left", fill="y", padx=(0, 7))
+
+                    left_col = tk.Frame(card, bg=item_bg)
+                    left_col.pack(side="left", anchor="n", padx=(0, 8))
+                    tk.Label(
+                        left_col,
+                        text=item.game_time,
+                        bg=badge_bg,
+                        fg=badge_fg,
+                        font=(self._cfg.font_family, 8, "bold"),
+                        padx=5,
+                        pady=1,
+                        width=6,
+                        anchor="center",
+                    ).pack(anchor="w")
+                    if item.next_objective:
+                        tk.Label(
+                            left_col,
+                            text=item.next_objective,
+                            bg=item_bg,
+                            fg="#94A3B8",
+                            font=(self._cfg.font_family, 7),
+                            anchor="w",
+                        ).pack(anchor="w", pady=(2, 0))
+
+                    body_col = tk.Frame(card, bg=item_bg)
+                    body_col.pack(side="left", fill="x", expand=True)
+                    tk.Label(
+                        body_col,
+                        text=item.direction,
+                        bg=item_bg,
+                        fg="#F8FAFC" if idx == 0 else "#E2E8F0",
+                        font=(self._cfg.font_family, 9, "bold"),
+                        anchor="w",
+                        justify="left",
+                        wraplength=hist_wrap,
+                    ).pack(fill="x", anchor="w")
+                    if item.reason:
+                        tk.Label(
+                            body_col,
+                            text=item.reason,
+                            bg=item_bg,
+                            fg="#94A3B8",
+                            font=(self._cfg.font_family, 8),
+                            anchor="w",
+                            justify="left",
+                            wraplength=hist_wrap,
+                        ).pack(fill="x", anchor="w", pady=(1, 0))
+
+            self._detail_frame.pack(fill="x", anchor="w", pady=(5, 2))
+
+        self._current_view = "history_panel"
         self._show_and_schedule_hide(duration_sec)
 
     def _render_status(self, text: str, duration_sec: float) -> None:
@@ -384,6 +772,7 @@ class ClickThroughOverlay:
         if self._meta_lbl:
             self._meta_lbl.configure(text="")
 
+        self._current_view = "status"
         self._show_and_schedule_hide(duration_sec)
 
     def _show_and_schedule_hide(self, duration_sec: float) -> None:
@@ -391,15 +780,19 @@ class ClickThroughOverlay:
         if root is None:
             return
         root.update_idletasks()
-        req_h = max(62, root.winfo_reqheight())
+        screen_h = root.winfo_screenheight()
+        max_h = max(140, screen_h - self._cfg.y - 24)
+        req_h = min(max(62, root.winfo_reqheight()), max_h)
         root.geometry(f"{self._cfg.width}x{req_h}+{self._cfg.x}+{self._cfg.y}")
         root.deiconify()
+        self._is_visible = True
         root.attributes("-topmost", True)
         self._apply_win32_click_through(root)
+        self._refresh_plan_button_style()
 
         self._cancel_hide_timer()
         if duration_sec > 0:
-            self._hide_after_id = root.after(int(duration_sec * 1000), root.withdraw)
+            self._hide_after_id = root.after(int(duration_sec * 1000), self._hide_main_window)
 
     def _cancel_hide_timer(self) -> None:
         if self._root is not None and self._hide_after_id is not None:

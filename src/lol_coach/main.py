@@ -130,20 +130,28 @@ class LiveCoachRunner:
         self._overlay.stop()
 
     def _start_hotkey_listener(self) -> None:
-        hotkey_name = self._cfg.trigger.hotkey
-        if not hotkey_name:
+        hotkey_name = self._cfg.trigger.hotkey.strip()
+        plan_hotkey_name = self._cfg.trigger.plan_hotkey.strip()
+        if not hotkey_name and not plan_hotkey_name:
             return
 
         def _on_press(key: keyboard.Key | keyboard.KeyCode | None) -> None:
-            if _match_hotkey(key, hotkey_name):
+            if hotkey_name and _match_hotkey(key, hotkey_name):
                 logger.info("Manual hotkey [%s] pressed.", hotkey_name.upper())
                 self._manual_event.set()
+            elif plan_hotkey_name and _match_hotkey(key, plan_hotkey_name):
+                logger.info("History/tactical panel toggle hotkey [%s] pressed.", plan_hotkey_name.upper())
+                self._overlay.toggle_history_panel()
 
         try:
             self._hotkey_listener = keyboard.Listener(on_press=_on_press)
             self._hotkey_listener.daemon = True
             self._hotkey_listener.start()
-            logger.info("Global hotkey listening on [%s].", hotkey_name.upper())
+            logger.info(
+                "Global hotkeys listening: analysis=[%s], tactical_plan=[%s].",
+                hotkey_name.upper() if hotkey_name else "OFF",
+                plan_hotkey_name.upper() if plan_hotkey_name else "OFF",
+            )
         except Exception as exc:
             logger.warning("Could not start hotkey listener: %s", exc)
 
@@ -152,6 +160,8 @@ class LiveCoachRunner:
         if draft is None:
             phase = self._lcu.get_gameflow_phase()
             if phase in {"None", "Lobby", "Matchmaking", "ReadyCheck"}:
+                if self._last_plan_fp:
+                    self._overlay.clear_pregame_plan()
                 self._last_pick_fp = ""
                 self._last_plan_fp = ""
             if manual_now:
@@ -264,6 +274,7 @@ class LiveCoachRunner:
                         self._trigger.reset()
                         self._capturer.reset()
                         self._session.reset_match(keep_pregame_plan=False)
+                        self._overlay.clear_pregame_plan()
                         self._overlay.hide()
                     self._stop_event.wait(1.0)
                 else:
@@ -300,6 +311,7 @@ class LiveCoachRunner:
                 self._trigger.reset()
                 self._capturer.reset()
                 self._session.reset_match(keep_pregame_plan=False)
+                self._overlay.clear_pregame_plan()
                 self._overlay.hide()
                 self._stop_event.wait(3.0)
                 continue
@@ -591,7 +603,7 @@ def _sample_mock_raw_game_data() -> dict[str, Any]:
 
 
 def _cmd_run(cfg: AppConfig) -> int:
-    overlay = ClickThroughOverlay(cfg.overlay)
+    overlay = ClickThroughOverlay(cfg.overlay, plan_hotkey=cfg.trigger.plan_hotkey)
     runner = LiveCoachRunner(cfg, overlay)
 
     def _handle_sigint(_sig: int, _frame: Any) -> None:
@@ -617,10 +629,10 @@ def _cmd_calibrate(cfg: AppConfig) -> int:
 
 
 def _cmd_preview_overlay(cfg: AppConfig, seconds: float) -> int:
-    overlay = ClickThroughOverlay(cfg.overlay)
+    overlay = ClickThroughOverlay(cfg.overlay, plan_hotkey=cfg.trigger.plan_hotkey)
 
     def _feed_samples() -> None:
-        step = max(3.5, seconds / 3.0)
+        step = max(3.5, seconds / 4.0)
         overlay.show_champ_picks(
             ChampPickAdvice(
                 draft_summary="我方已有剑魔+佛耶戈+泰坦，缺稳定AP先手与游走节奏",
@@ -653,6 +665,19 @@ def _cmd_preview_overlay(cfg: AppConfig, seconds: float) -> int:
         overlay.show_decision(
             CoachDecision(
                 should_notify=True,
+                urgency="medium",
+                direction="先推中线再靠上河道，配合打野抢第一波巢虫",
+                reason="发条刚回家补给，中路有线权且敌方打野在下路露头",
+                next_objective="巢虫 0:35",
+                duration_sec=1.9,
+            ),
+            "05:25",
+        )
+        time.sleep(1.5)
+
+        overlay.show_decision(
+            CoachDecision(
+                should_notify=True,
                 urgency="high",
                 direction="中线推完立刻抢小龙河道视野，别去上路",
                 reason="小龙40秒刷新，敌方打野上路露头且敌辅助阵亡",
@@ -662,10 +687,13 @@ def _cmd_preview_overlay(cfg: AppConfig, seconds: float) -> int:
             "12:20",
         )
         time.sleep(step)
+
+        overlay.toggle_history_panel()
+        time.sleep(step + 1.5)
         overlay.stop()
 
     print(
-        f"正在屏幕坐标 ({cfg.overlay.x}, {cfg.overlay.y}) 依次预览「BP推荐 -> 局前战术 -> 局中文字条」（约 {seconds:.0f}s）..."
+        f"正在屏幕坐标 ({cfg.overlay.x}, {cfg.overlay.y}) 依次预览「BP推荐 -> 局前战术 -> 局中文字条 -> 本局战报/历史列表」（约 {seconds:.0f}s）..."
     )
     threading.Thread(target=_feed_samples, daemon=True).start()
     overlay.run_mainloop()
@@ -733,7 +761,7 @@ def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: b
         print("\n（离线模式未调用真实 agy；加 `--use-agy` 可通过 127.0.0.1:7890 代理实测本地 agy CLI）")
 
     if show_overlay and (pick_advice or plan):
-        overlay = ClickThroughOverlay(cfg.overlay)
+        overlay = ClickThroughOverlay(cfg.overlay, plan_hotkey=cfg.trigger.plan_hotkey)
 
         def _show() -> None:
             if pick_advice:

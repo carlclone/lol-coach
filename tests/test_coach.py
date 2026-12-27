@@ -9,14 +9,16 @@ from PIL import Image
 from lol_coach.agy_bridge import (
     AgyCoachSession,
     AgyPreGameAdvisor,
+    CoachDecision,
     PreGamePlan,
     _parse_json_fallback,
     build_agy_env,
 )
 from lol_coach.collector import parse_all_game_data
-from lol_coach.config import AgyConfig, TriggerConfig, load_config
+from lol_coach.config import AgyConfig, OverlayConfig, TriggerConfig, load_config
 from lol_coach.lcu_client import _discover_from_ux_logs
 from lol_coach.main import _sample_mock_champ_select, _sample_mock_raw_game_data
+from lol_coach.overlay import ClickThroughOverlay
 from lol_coach.trigger import EventTrigger
 from lol_coach.vision import generate_mock_screen
 
@@ -28,6 +30,10 @@ def test_load_default_config_for_1680x1050_and_proxy() -> None:
     assert cfg.capture.mode == "fullscreen"
     assert cfg.overlay.x == 500
     assert cfg.overlay.width == 680
+    assert cfg.overlay.plan_toggle_display_seconds == 20.0
+    assert cfg.overlay.history_max_items == 8
+    assert cfg.overlay.plan_button_enabled is True
+    assert cfg.trigger.plan_hotkey == "f7"
     assert cfg.agy.model == "gemini-4-hydrogen-medium"
     assert cfg.agy.http_proxy == "http://127.0.0.1:7890"
     assert cfg.agy.https_proxy == "http://127.0.0.1:7890"
@@ -245,3 +251,40 @@ def test_discover_lcu_credentials_from_ux_logs_matches_live_pid(tmp_path: Path) 
 
     # When client is not running (empty PIDs), do not read stale logs
     assert _discover_from_ux_logs(ux_pids=set(), app_pids=set(), search_dirs=[tmp_path]) is None
+
+
+def test_overlay_history_recording_cap_and_toggle_state() -> None:
+    ov = ClickThroughOverlay(OverlayConfig(history_max_items=3, plan_toggle_display_seconds=20.0), plan_hotkey="f7")
+    assert not ov._has_history_content()
+    assert ov._plan_button_text(expanded=False) == "战报 F7"
+
+    # Record 4 decisions -> keeps newest 3 in newest-first order
+    for i in range(1, 5):
+        ov._record_decision(
+            CoachDecision(
+                should_notify=True,
+                urgency="high" if i == 4 else "medium",
+                direction=f"动作 {i}",
+                reason=f"原因 {i}",
+                next_objective=f"目标 {i}",
+            ),
+            game_time=f"0{i}:00",
+        )
+    assert len(ov._decision_history) == 3
+    assert [e.direction for e in ov._decision_history] == ["动作 4", "动作 3", "动作 2"]
+    assert ov._has_history_content()
+    assert ov._plan_button_text(expanded=False) == "战报(3) F7"
+    assert ov._plan_button_text(expanded=True) == "收起战报 F7"
+
+    # Toggle opens history panel when closed, and closes it when already open
+    with patch.object(ov, "_render_history_panel") as m_render, patch.object(ov, "_hide_main_window") as m_hide:
+        ov._is_visible = False
+        ov._current_view = "none"
+        ov._toggle_history_panel()
+        m_render.assert_called_once_with(duration_sec=20.0)
+        m_hide.assert_not_called()
+
+        ov._is_visible = True
+        ov._current_view = "history_panel"
+        ov._toggle_history_panel()
+        m_hide.assert_called_once()

@@ -28,6 +28,12 @@ class OverlayConfig:
     alpha: float = 0.88
     display_seconds: float = 25.0
     pregame_display_seconds: float = 75.0
+    plan_toggle_display_seconds: float = 20.0
+    history_max_items: int = 8
+    plan_button_enabled: bool = True
+    plan_button_x: int = 1588
+    plan_button_y: int = 36
+    plan_button_alpha: float = 0.82
     font_family: str = "Microsoft YaHei UI"
     show_manual_thinking: bool = True
 
@@ -65,6 +71,7 @@ class TriggerConfig:
     periodic_fallback_sec: float = 60.0
     objective_lead_sec: int = 50
     hotkey: str = "f8"
+    plan_hotkey: str = "f7"
     first_dragon_sec: int = 300
     first_grubs_sec: int = 360
     first_herald_sec: int = 840
