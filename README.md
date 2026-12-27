@@ -9,6 +9,7 @@
   - 默认使用 **`gemini-4-hydrogen-medium`**（Gemini Hydrogen Medium），每局维护 1 个常驻 `agy --input-format stream-json --output-format stream-json` 会话，命中 Prompt Cache。
 - **代理内置**：默认已向 `agy` 子进程自动注入 `HTTP_PROXY` / `HTTPS_PROXY = http://127.0.0.1:7890`（可在 `config/settings.toml` 修改）。
 - **不打扰文字条 + 随时可看历史战报**：适配 **1680×1050** 的置顶半透明 **Windows 鼠标穿透浮窗**——局前展开为紧凑卡片，进入对局后自动收回为极简双行文字条；局中随时按 **F7** 或点击右上角迷你 **`[战报 F7]`** 胶囊（不抢游戏焦点）即可呼出/收起「**本局战术简报 + 历史分析列表**」（最新在前，20 秒自动收起兜底），再也不怕弹窗一闪而过没看完。
+- **每局独立归档（JSON + Markdown + 截图）**：默认自动按局归档到 `runtime/matches/<日期时间>_<英雄>_<模式>/`，实时写入 `match.json`（结构化原始数据）、`report.md`（含双方战绩表、局前 BP/战术简报、局中全量分析时间线与画面引用）以及 `frames/`（该局全部独立截图副本，不受滚动清理影响），对局结束或中途退出均自动落盘。
 
 ## 常用命令
 
@@ -27,3 +28,4 @@
 - `[capture]`：默认 `mode = "fullscreen"`、`jpeg_quality = 88`、`only_when_lol_foreground = true`（切屏不截桌面）。
 - `[pregame]`：`preferred_champions` 可填常玩英雄池（留空自动读取 LCU 熟练度）。
 - `[overlay]`：默认 `x = 500, y = 58, width = 680`（1680×1050 顶部记分板正下方居中，LoL 需设为 **无边框模式**）。
+- `[archive]`：默认 `enabled = true`、`matches_dir = "runtime/matches"`、`archive_frames = true`（每局独立目录保存 `match.json`、`report.md` 与 `frames/` 截图）。

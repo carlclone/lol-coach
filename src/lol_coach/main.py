@@ -20,6 +20,7 @@ from lol_coach.agy_bridge import (
     CoachDecision,
     PreGamePlan,
 )
+from lol_coach.archive import MatchArchiveManager
 from lol_coach.collector import (
     LiveClientCollector,
     format_game_time,
@@ -108,6 +109,7 @@ class LiveCoachRunner:
         self._capturer = ScreenCapturer(cfg.display, cfg.capture, cfg.agy.frames_dir)
         self._pregame_advisor = AgyPreGameAdvisor(cfg.agy, cwd=cfg.root_dir)
         self._session = AgyCoachSession(cfg.agy, cwd=cfg.root_dir)
+        self._archive = MatchArchiveManager(cfg.archive, cfg.agy)
         self._hotkey_listener: keyboard.Listener | None = None
         self._last_pick_fp = ""
         self._last_plan_fp = ""
@@ -126,6 +128,7 @@ class LiveCoachRunner:
                 self._hotkey_listener.stop()
             except Exception:
                 pass
+        self._archive.finish_match(end_reason="interrupted")
         self._session.close()
         self._collector.close()
         self._lcu.close()
@@ -164,6 +167,7 @@ class LiveCoachRunner:
             if phase in {"None", "Lobby", "Matchmaking", "ReadyCheck"}:
                 if self._last_plan_fp:
                     self._overlay.clear_pregame_plan()
+                self._archive.finish_pregame_only(end_reason=f"phase:{phase}")
                 self._last_pick_fp = ""
                 self._last_plan_fp = ""
             if manual_now:
@@ -216,6 +220,7 @@ class LiveCoachRunner:
                     return
 
                 _log_champ_picks(advice)
+                self._archive.record_champ_pick(draft, advice)
                 if advice.recommendations:
                     self._overlay.show_champ_picks(advice)
             return
@@ -246,6 +251,12 @@ class LiveCoachRunner:
                     return
 
                 _log_pregame_plan(plan, draft.my_champion)
+                self._archive.record_pregame_plan(
+                    plan,
+                    source="champ_select",
+                    champion=draft.my_champion,
+                    draft=draft,
+                )
                 self._session.set_pregame_plan(plan)
                 self._overlay.show_pregame_plan(plan, champion=draft.my_champion)
 
@@ -273,6 +284,7 @@ class LiveCoachRunner:
                         missed_polls = 0
                         self._last_pick_fp = ""
                         self._last_plan_fp = ""
+                        self._archive.finish_match(end_reason="client_disconnected")
                         self._trigger.reset()
                         self._capturer.reset()
                         self._session.reset_match(keep_pregame_plan=False)
@@ -292,6 +304,7 @@ class LiveCoachRunner:
                 self._capturer.reset()
                 # Preserve pre-game tactical plan generated during Champ Select!
                 self._session.reset_match(keep_pregame_plan=True)
+                self._archive.start_live_match(snap)
                 logger.info(
                     "Match detected: %s (%s, %s, pregame_plan=%s)",
                     snap.active_champion,
@@ -305,11 +318,14 @@ class LiveCoachRunner:
                         duration_sec=5.0,
                     )
 
+            self._archive.update_latest_snapshot(snap)
+
             if snap.game_ended:
                 logger.info("GameEnd event received. Closing agy session.")
                 in_game = False
                 self._last_pick_fp = ""
                 self._last_plan_fp = ""
+                self._archive.finish_match(end_reason="game_end", final_snapshot=snap)
                 self._trigger.reset()
                 self._capturer.reset()
                 self._session.reset_match(keep_pregame_plan=False)
@@ -333,6 +349,12 @@ class LiveCoachRunner:
                         plan = self._pregame_advisor.generate_plan_from_live(snap)
                         if not plan.raw_error and plan.role_identity:
                             _log_pregame_plan(plan, snap.active_champion)
+                            self._archive.record_pregame_plan(
+                                plan,
+                                source="live_opening",
+                                champion=snap.active_champion,
+                                snapshot=snap,
+                            )
                             self._session.set_pregame_plan(plan)
                             self._overlay.show_pregame_plan(
                                 plan,
@@ -372,6 +394,15 @@ class LiveCoachRunner:
                 except Exception as exc:
                     logger.exception("Failed during agy analysis: %s", exc)
                     continue
+
+                self._archive.record_analysis(
+                    snapshot=snap,
+                    trigger_reason=decision_trigger.reason,
+                    decision=coach_decision,
+                    screen_path=screen_path,
+                    is_opening=decision_trigger.is_opening,
+                    is_manual=decision_trigger.is_manual,
+                )
 
                 if coach_decision.raw_error:
                     logger.warning("agy returned error: %s", coach_decision.raw_error)

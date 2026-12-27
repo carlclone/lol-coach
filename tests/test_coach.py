@@ -9,13 +9,16 @@ from PIL import Image
 from lol_coach.agy_bridge import (
     AgyCoachSession,
     AgyPreGameAdvisor,
+    ChampPickAdvice,
+    ChampRecommendation,
     CoachDecision,
     PreGamePlan,
     _parse_json_fallback,
     build_agy_env,
 )
+from lol_coach.archive import MatchArchiveManager
 from lol_coach.collector import parse_all_game_data
-from lol_coach.config import AgyConfig, OverlayConfig, TriggerConfig, load_config
+from lol_coach.config import AgyConfig, ArchiveConfig, OverlayConfig, TriggerConfig, load_config
 from lol_coach.lcu_client import _discover_from_ux_logs
 from lol_coach.main import _sample_mock_champ_select, _sample_mock_raw_game_data
 from lol_coach.overlay import ClickThroughOverlay
@@ -40,6 +43,9 @@ def test_load_default_config_for_1680x1050_and_proxy() -> None:
     assert cfg.agy.schema_path.exists()
     assert cfg.agy.champ_pick_schema_path.exists()
     assert cfg.agy.pregame_plan_schema_path.exists()
+    assert cfg.archive.enabled is True
+    assert cfg.archive.archive_frames is True
+    assert cfg.archive.matches_dir.name == "matches"
 
     env = build_agy_env(cfg.agy)
     assert env["HTTP_PROXY"] == "http://127.0.0.1:7890"
@@ -291,3 +297,168 @@ def test_overlay_history_recording_cap_and_toggle_state() -> None:
         ov._current_view = "history_panel"
         ov._toggle_history_panel()
         m_hide.assert_called_once()
+
+
+def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None:
+    archive_cfg = ArchiveConfig(
+        enabled=True,
+        matches_dir=tmp_path / "matches",
+        archive_frames=True,
+    )
+    agy_cfg = AgyConfig(model="gemini-4-hydrogen-medium")
+    mgr = MatchArchiveManager(archive_cfg, agy_cfg)
+
+    # 1. Pre-game BP recommendation
+    draft_pick = _sample_mock_champ_select(finalized=False)
+    advice = ChampPickAdvice(
+        draft_summary="缺稳定AP先手与游走节奏",
+        recommendations=[
+            ChampRecommendation("阿狸", "配佛耶戈泰坦抓单强"),
+            ChampRecommendation("岩雀", "限制盲僧突进"),
+        ],
+        duration_sec=1.8,
+    )
+    dir_after_pick = mgr.record_champ_pick(draft_pick, advice)
+    assert dir_after_pick is not None
+    assert (dir_after_pick / "match.json").exists()
+    assert (dir_after_pick / "report.md").exists()
+
+    # 2. Pre-game tactical plan
+    draft_final = _sample_mock_champ_select(finalized=True)
+    plan = PreGamePlan(
+        role_identity="中期节奏发动机与侧翼抓单核心",
+        skill_tips="W加速走位拉扯，留一段R防盲僧踢回",
+        early_game="抢中线权帮打野控巢虫",
+        mid_game="推边线靠中控小龙视野",
+        late_game="大龙区侧翼魅惑逼金克丝闪现",
+        teamfight_plan="等泰坦吃发条大招后再R进场",
+        compact_memory="阿狸中期节奏抓单核，团战盯金克丝。",
+        duration_sec=2.6,
+    )
+    mgr.record_pregame_plan(plan, source="champ_select", champion="阿狸", draft=draft_final)
+
+    # 3. Enter live match -> reuses same archive & renames dir to Ahri_CLASSIC
+    raw = _sample_mock_raw_game_data()
+    snap = parse_all_game_data(raw, TriggerConfig())
+    live_dir = mgr.start_live_match(snap)
+    assert live_dir is not None
+    assert live_dir.name.endswith("_Ahri_CLASSIC")
+
+    # 4. In-game analyses: notified with screenshot + silent without screenshot + error
+    src_frame = generate_mock_screen(tmp_path / "live_frames" / "screen_t0740_12345.jpg")
+    mgr.record_analysis(
+        snap,
+        trigger_reason="小龙40秒刷新",
+        decision=CoachDecision(
+            should_notify=True,
+            urgency="high",
+            direction="推完中线立刻抢小龙河道视野",
+            reason="敌打野上路露头且敌辅助阵亡",
+            next_objective="小龙 0:40",
+            duration_sec=2.1,
+        ),
+        screen_path=src_frame,
+        is_manual=True,
+    )
+    # Remove source frame to verify match folder holds its own archived copy
+    src_frame.unlink()
+
+    mgr.record_analysis(
+        snap,
+        trigger_reason="定时巡检",
+        decision=CoachDecision(
+            should_notify=False,
+            urgency="low",
+            direction="",
+            reason="局势平稳，维持原方向",
+            next_objective="",
+            duration_sec=1.5,
+        ),
+        screen_path=None,
+    )
+
+    mgr.record_analysis(
+        snap,
+        trigger_reason="手动热键",
+        decision=CoachDecision(
+            should_notify=False,
+            urgency="low",
+            direction="",
+            reason="",
+            next_objective="",
+            duration_sec=35.0,
+            raw_error="agy 响应超时(35s)",
+        ),
+        screen_path=None,
+        is_manual=True,
+    )
+
+    # 5. Finalize on GameEnd with Win result
+    raw_end = _sample_mock_raw_game_data()
+    raw_end["gameData"]["gameTime"] = 1820.0
+    raw_end["events"]["Events"].append(
+        {"EventID": 99, "EventName": "GameEnd", "EventTime": 1820.0, "Result": "Win"}
+    )
+    end_snap = parse_all_game_data(raw_end, TriggerConfig())
+    final_dir = mgr.finish_match(end_reason="game_end", final_snapshot=end_snap)
+    assert final_dir == live_dir
+    assert mgr.current_match_dir is None
+
+    # Verify archived screenshot exists independently
+    archived_frame = final_dir / "frames" / "screen_t0740_12345.jpg"
+    assert archived_frame.exists()
+
+    # Verify match.json structure and stats
+    data = json.loads((final_dir / "match.json").read_text(encoding="utf-8"))
+    assert data["status"] == "completed"
+    assert data["result"] == "Win"
+    assert data["player"]["champion"] == "Ahri"
+    assert data["game"]["duration_text"] == "30:20"
+    assert len(data["draft"]["pick_recommendations"]) == 1
+    assert data["pregame_plan"]["role_identity"] == "中期节奏发动机与侧翼抓单核心"
+    assert data["final_summary"]["me"]["champion"] == "Ahri"
+    assert data["stats"]["total_analyses"] == 3
+    assert data["stats"]["notified_count"] == 1
+    assert data["stats"]["manual_count"] == 2
+    assert data["stats"]["error_count"] == 1
+    assert data["stats"]["archived_frames_count"] == 1
+    assert data["analyses"][0]["screenshot"] == "frames/screen_t0740_12345.jpg"
+
+    # Verify report.md content
+    md = (final_dir / "report.md").read_text(encoding="utf-8")
+    assert "# 对局分析记录：Ahri（中单 · CLASSIC）" in md
+    assert "胜利 (Win)" in md
+    assert "## 局前 BP 英雄推荐" in md
+    assert "## 局前战术简报" in md
+    assert "推完中线立刻抢小龙河道视野" in md
+    assert "静默未弹窗" in md
+    assert "分析失败" in md
+    assert "![12:20 游戏画面](frames/screen_t0740_12345.jpg)" in md
+
+
+def test_match_archive_dodged_pregame_and_midgame_interrupt(tmp_path: Path) -> None:
+    archive_cfg = ArchiveConfig(enabled=True, matches_dir=tmp_path / "matches", archive_frames=True)
+    agy_cfg = AgyConfig(model="gemini-4-hydrogen-medium")
+    mgr = MatchArchiveManager(archive_cfg, agy_cfg)
+
+    # Dodged Champ Select closes cleanly and does not merge into next match
+    mgr.record_champ_pick(
+        _sample_mock_champ_select(finalized=False),
+        ChampPickAdvice(draft_summary="测试BP", recommendations=[ChampRecommendation("阿狸", "稳")]),
+    )
+    dodged_dir = mgr.finish_pregame_only("phase:Lobby")
+    assert dodged_dir is not None
+    assert mgr.current_match_dir is None
+    dodged_data = json.loads((dodged_dir / "match.json").read_text(encoding="utf-8"))
+    assert dodged_data["status"] == "ended_in_champ_select"
+
+    # Mid-game launch followed by Ctrl+C interrupt preserves latest snapshot
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+    live_dir = mgr.start_live_match(snap)
+    assert live_dir is not None and live_dir != dodged_dir
+    mgr.update_latest_snapshot(snap)
+    closed_dir = mgr.finish_match(end_reason="interrupted")
+    assert closed_dir == live_dir
+    interrupted_data = json.loads((closed_dir / "match.json").read_text(encoding="utf-8"))
+    assert interrupted_data["status"] == "interrupted"
+    assert interrupted_data["final_summary"]["me"]["kills"] == 4

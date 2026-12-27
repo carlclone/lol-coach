@@ -88,6 +88,13 @@ class LiveApiConfig:
 
 
 @dataclass(slots=True)
+class ArchiveConfig:
+    enabled: bool = True
+    matches_dir: Path = Path("runtime/matches")
+    archive_frames: bool = True
+
+
+@dataclass(slots=True)
 class AppConfig:
     root_dir: Path
     display: DisplayConfig
@@ -97,6 +104,7 @@ class AppConfig:
     pregame: PreGameConfig
     trigger: TriggerConfig
     live_api: LiveApiConfig
+    archive: ArchiveConfig
 
 
 def _resolve_path(root_dir: Path, raw_path: str | Path) -> Path:
@@ -151,6 +159,10 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     trigger = TriggerConfig(**raw.get("trigger", {}))
     live_api = LiveApiConfig(**raw.get("live_api", {}))
 
+    archive_raw = dict(raw.get("archive", {}))
+    matches_dir = _resolve_path(root_dir, archive_raw.pop("matches_dir", "runtime/matches"))
+    archive = ArchiveConfig(matches_dir=matches_dir, **archive_raw)
+
     return AppConfig(
         root_dir=root_dir,
         display=display,
@@ -160,4 +172,5 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         pregame=pregame,
         trigger=trigger,
         live_api=live_api,
+        archive=archive,
     )

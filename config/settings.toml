@@ -93,3 +93,11 @@ baron_respawn_sec = 360
 [live_api]
 url = "https://127.0.0.1:2999/liveclientdata/allgamedata"
 request_timeout_sec = 1.5
+
+[archive]
+# Persist per-match analysis history as JSON + Markdown report
+enabled = true
+# Directory where each match gets its own subfolder (match.json + report.md + frames/)
+matches_dir = "runtime/matches"
+# Copy every analysis screenshot into the match's own frames/ folder so it won't be overwritten
+archive_frames = true
