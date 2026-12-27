@@ -6,17 +6,11 @@ height = 1050
 # mss monitor index: 1 = primary monitor
 monitor_index = 1
 
-[minimap]
-# Default minimap region for 1680x1050 (bottom-right, ~100% LoL minimap scale).
-# Run `uv run lol-coach calibrate` while in Practice Tool / Replay to fine-tune.
-left = 1405
-top = 775
-width = 265
-height = 265
-# Combine previous frame (left) + current frame (right) into a single image
-# so the VLM can infer champion movement and wave push direction in 1 read_file call.
-combine_prev_frame = true
-prev_frame_interval_sec = 8.0
+[capture]
+# "fullscreen" captures full 1680x1050 game screen (lane/HP/HUD + bottom-right minimap)
+mode = "fullscreen"
+# JPEG quality (1-95); 88 keeps minimap icons crisp while keeping file size small (~250KB)
+jpeg_quality = 88
 # Skip screenshot capture if League of Legends window is not in foreground
 only_when_lol_foreground = true
 # Keep only the latest N frame files in runtime/frames
@@ -40,11 +34,11 @@ executable = "agy"
 # Local proxy injected into agy CLI subprocess environment
 http_proxy = "http://127.0.0.1:7890"
 https_proxy = "http://127.0.0.1:7890"
-# Fast model available on all plans; run `agy models` to inspect your account's options
-model = "gemini-helium-low"
-# Optional stronger model for pre-game draft & tactical briefing (leave empty to reuse `model`)
+# Default model (Gemini Hydrogen Medium)
+model = "gemini-4-hydrogen-medium"
+# Optional model override for pre-game draft & tactical briefing (leave empty to reuse `model`)
 opening_model = ""
-timeout_sec = 30.0
+timeout_sec = 35.0
 pregame_timeout_sec = 45.0
 # Rotate persistent stream-json session after N turns to prevent context bloat
 max_turns_per_session = 18

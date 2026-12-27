@@ -13,13 +13,9 @@ class DisplayConfig:
 
 
 @dataclass(slots=True)
-class MinimapConfig:
-    left: int = 1405
-    top: int = 775
-    width: int = 265
-    height: int = 265
-    combine_prev_frame: bool = True
-    prev_frame_interval_sec: float = 8.0
+class CaptureConfig:
+    mode: str = "fullscreen"  # "fullscreen"
+    jpeg_quality: int = 88
     only_when_lol_foreground: bool = True
     max_saved_frames: int = 12
 
@@ -41,9 +37,9 @@ class AgyConfig:
     executable: str = "agy"
     http_proxy: str = "http://127.0.0.1:7890"
     https_proxy: str = "http://127.0.0.1:7890"
-    model: str = "gemini-helium-low"
+    model: str = "gemini-4-hydrogen-medium"
     opening_model: str = ""
-    timeout_sec: float = 30.0
+    timeout_sec: float = 35.0
     pregame_timeout_sec: float = 45.0
     max_turns_per_session: int = 18
     frames_dir: Path = Path("runtime/frames")
@@ -88,7 +84,7 @@ class LiveApiConfig:
 class AppConfig:
     root_dir: Path
     display: DisplayConfig
-    minimap: MinimapConfig
+    capture: CaptureConfig
     overlay: OverlayConfig
     agy: AgyConfig
     pregame: PreGameConfig
@@ -116,7 +112,15 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
             raw = tomllib.load(f)
 
     display = DisplayConfig(**raw.get("display", {}))
-    minimap = MinimapConfig(**raw.get("minimap", {}))
+    capture_raw = raw.get("capture", {})
+    if not capture_raw and "minimap" in raw:
+        # Graceful migration if an older config file still has [minimap]
+        old = raw["minimap"]
+        capture_raw = {
+            "only_when_lol_foreground": old.get("only_when_lol_foreground", True),
+            "max_saved_frames": old.get("max_saved_frames", 12),
+        }
+    capture = CaptureConfig(**capture_raw)
     overlay = OverlayConfig(**raw.get("overlay", {}))
 
     agy_raw = dict(raw.get("agy", {}))
@@ -143,7 +147,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     return AppConfig(
         root_dir=root_dir,
         display=display,
-        minimap=minimap,
+        capture=capture,
         overlay=overlay,
         agy=agy,
         pregame=pregame,

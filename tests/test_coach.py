@@ -17,15 +17,17 @@ from lol_coach.collector import parse_all_game_data
 from lol_coach.config import AgyConfig, TriggerConfig, load_config
 from lol_coach.main import _sample_mock_champ_select, _sample_mock_raw_game_data
 from lol_coach.trigger import EventTrigger
-from lol_coach.vision import _stitch_pair, generate_mock_minimap
+from lol_coach.vision import generate_mock_screen
 
 
 def test_load_default_config_for_1680x1050_and_proxy() -> None:
     cfg = load_config()
     assert cfg.display.width == 1680
     assert cfg.display.height == 1050
+    assert cfg.capture.mode == "fullscreen"
     assert cfg.overlay.x == 500
     assert cfg.overlay.width == 680
+    assert cfg.agy.model == "gemini-4-hydrogen-medium"
     assert cfg.agy.http_proxy == "http://127.0.0.1:7890"
     assert cfg.agy.https_proxy == "http://127.0.0.1:7890"
     assert cfg.agy.schema_path.exists()
@@ -113,7 +115,7 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
     prompt = session._build_prompt(
         snapshot=snap,
         trigger_reason="定时巡检",
-        minimap_path=None,
+        screen_path=None,
         is_opening=False,
         is_manual=False,
     )
@@ -173,16 +175,11 @@ def test_trigger_player_death_and_item_spike() -> None:
     assert "Zhonya's Hourglass" in d_item.reason
 
 
-def test_stitch_pair_and_mock_minimap(tmp_path: Path) -> None:
-    p1 = Image.new("RGB", (265, 265), (10, 20, 30))
-    p2 = Image.new("RGB", (265, 265), (30, 40, 50))
-    stitched = _stitch_pair(p1, p2, delta_sec=8.0)
-    assert stitched.size == (265 * 2 + 4, 265 + 20)
-
-    out = generate_mock_minimap(tmp_path / "mock.png")
+def test_generate_mock_fullscreen(tmp_path: Path) -> None:
+    out = generate_mock_screen(tmp_path / "mock_screen.jpg", width=1680, height=1050)
     assert out.exists()
     with Image.open(out) as im:
-        assert im.size == (265 * 2 + 4, 265 + 20)
+        assert im.size == (1680, 1050)
 
 
 def test_parse_json_fallback_strips_code_fence() -> None:
@@ -195,11 +192,11 @@ def test_parse_json_fallback_strips_code_fence() -> None:
 def test_agy_bridge_handles_stream_json_turn(tmp_path: Path) -> None:
     schema_file = tmp_path / "schema.json"
     schema_file.write_text(json.dumps({"type": "object"}), encoding="utf-8")
-    minimap_file = generate_mock_minimap(tmp_path / "frames" / "minimap_t0740.png")
+    screen_file = generate_mock_screen(tmp_path / "frames" / "screen_t0740.jpg")
 
     cfg = AgyConfig(
         executable="agy",
-        model="gemini-helium-low",
+        model="gemini-4-hydrogen-medium",
         frames_dir=tmp_path / "frames",
         schema_path=schema_file,
     )
@@ -218,7 +215,7 @@ def test_agy_bridge_handles_stream_json_turn(tmp_path: Path) -> None:
     }
 
     with patch.object(session, "start"), patch.object(session, "_send_turn", return_value=fake_result):
-        dec = session.analyze(snap, "小龙40秒刷新", minimap_file, is_manual=True)
+        dec = session.analyze(snap, "小龙40秒刷新", screen_file, is_manual=True)
 
     assert dec.should_notify is True
     assert dec.urgency == "high"

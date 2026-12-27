@@ -34,9 +34,9 @@ from lol_coach.lcu_client import (
 from lol_coach.overlay import ClickThroughOverlay
 from lol_coach.trigger import EventTrigger
 from lol_coach.vision import (
-    MinimapCapturer,
-    capture_calibration_preview,
-    generate_mock_minimap,
+    ScreenCapturer,
+    capture_screen_preview,
+    generate_mock_screen,
 )
 
 logger = logging.getLogger("lol_coach")
@@ -103,7 +103,7 @@ class LiveCoachRunner:
         self._collector = LiveClientCollector(cfg.live_api, cfg.trigger)
         self._lcu = LcuClient(cfg.pregame)
         self._trigger = EventTrigger(cfg.trigger)
-        self._capturer = MinimapCapturer(cfg.display, cfg.minimap, cfg.agy.frames_dir)
+        self._capturer = ScreenCapturer(cfg.display, cfg.capture, cfg.agy.frames_dir)
         self._pregame_advisor = AgyPreGameAdvisor(cfg.agy, cwd=cfg.root_dir)
         self._session = AgyCoachSession(cfg.agy, cwd=cfg.root_dir)
         self._hotkey_listener: keyboard.Listener | None = None
@@ -293,8 +293,6 @@ class LiveCoachRunner:
                 self._stop_event.wait(3.0)
                 continue
 
-            self._capturer.sample_background_frame()
-
             decision_trigger = self._trigger.evaluate(snap, manual_requested=manual_now)
             if decision_trigger.should_analyze:
                 game_time_str = format_game_time(snap.game_time)
@@ -327,9 +325,9 @@ class LiveCoachRunner:
                         logger.warning("Fallback opening briefing failed: %s", exc)
 
                 if decision_trigger.is_manual and self._cfg.overlay.show_manual_thinking:
-                    self._overlay.show_status("正在结合小地图分析局势...", duration_sec=8.0)
+                    self._overlay.show_status("正在结合全屏游戏画面分析局势...", duration_sec=8.0)
 
-                minimap_path = self._capturer.capture_for_analysis(
+                screen_path = self._capturer.capture_for_analysis(
                     game_time_sec=snap.game_time,
                     force=decision_trigger.is_manual,
                 )
@@ -337,7 +335,7 @@ class LiveCoachRunner:
                     coach_decision = self._session.analyze(
                         snapshot=snap,
                         trigger_reason=decision_trigger.reason,
-                        minimap_path=minimap_path,
+                        screen_path=screen_path,
                         is_opening=decision_trigger.is_opening,
                         is_manual=decision_trigger.is_manual,
                     )
@@ -600,14 +598,10 @@ def _cmd_run(cfg: AppConfig) -> int:
 
 def _cmd_calibrate(cfg: AppConfig) -> int:
     out_dir = cfg.root_dir / "runtime"
-    preview, crop = capture_calibration_preview(cfg.display, cfg.minimap, out_dir)
-    print(f"已生成校准预览图: {preview}")
-    print(f"已生成小地图裁剪图: {crop}")
-    print(
-        f"当前配置: left={cfg.minimap.left}, top={cfg.minimap.top}, "
-        f"width={cfg.minimap.width}, height={cfg.minimap.height}"
-    )
-    print("如红框未精准框住小地图，请在 config/settings.toml 的 [minimap] 中微调后重跑此命令。")
+    preview, size = capture_screen_preview(cfg.display, cfg.capture, out_dir)
+    print(f"已生成全屏截图预览: {preview} (分辨率 {size[0]}x{size[1]})")
+    print(f"当前显示器序号: monitor_index={cfg.display.monitor_index}")
+    print("如截取的不是游戏所在屏幕，请在 config/settings.toml 的 [display] 中修改 monitor_index。")
     return 0
 
 
@@ -746,8 +740,12 @@ def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: b
 
 def _cmd_mock(cfg: AppConfig, use_agy: bool, show_overlay: bool) -> int:
     snap = parse_all_game_data(_sample_mock_raw_game_data(), cfg.trigger)
-    mock_img = generate_mock_minimap(cfg.agy.frames_dir / "minimap_mock_t0740.png")
-    print(f"已生成模拟双帧小地图: {mock_img}")
+    mock_img = generate_mock_screen(
+        cfg.agy.frames_dir / "screen_mock_t0740.jpg",
+        width=cfg.display.width,
+        height=cfg.display.height,
+    )
+    print(f"已生成模拟全屏游戏截图: {mock_img} ({cfg.display.width}x{cfg.display.height})")
     print(f"模拟战况时间: {format_game_time(snap.game_time)} | 英雄: {snap.active_champion}")
 
     if use_agy:
@@ -756,7 +754,7 @@ def _cmd_mock(cfg: AppConfig, use_agy: bool, show_overlay: bool) -> int:
             decision = session.analyze(
                 snapshot=snap,
                 trigger_reason="小龙还有约40秒刷新，提前布局兵线与视野",
-                minimap_path=mock_img,
+                screen_path=mock_img,
                 is_manual=True,
             )
         except AgyAuthError as exc:
@@ -807,7 +805,7 @@ def cli(argv: list[str] | None = None) -> int:
 
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("run", help="Run live coach (pre-game BP/plan + in-game macro bar)")
-    sub.add_parser("calibrate", help="Capture 1680x1050 screen with red minimap crop box")
+    sub.add_parser("calibrate", help="Capture a full-screen preview to verify monitor selection")
 
     p_prev = sub.add_parser("preview-overlay", help="Preview pre-game cards & in-game overlay bar")
     p_prev.add_argument("--seconds", type=float, default=14.0, help="Total preview duration in seconds")

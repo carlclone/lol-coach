@@ -354,7 +354,7 @@ class AgyCoachSession:
         self,
         snapshot: GameSnapshot,
         trigger_reason: str,
-        minimap_path: Path | None,
+        screen_path: Path | None,
         is_opening: bool = False,
         is_manual: bool = False,
     ) -> CoachDecision:
@@ -367,7 +367,7 @@ class AgyCoachSession:
             prompt = self._build_prompt(
                 snapshot=snapshot,
                 trigger_reason=trigger_reason,
-                minimap_path=minimap_path,
+                screen_path=screen_path,
                 is_opening=is_opening,
                 is_manual=is_manual,
             )
@@ -417,7 +417,7 @@ class AgyCoachSession:
         *,
         snapshot: GameSnapshot,
         trigger_reason: str,
-        minimap_path: Path | None,
+        screen_path: Path | None,
         is_opening: bool,
         is_manual: bool,
     ) -> str:
@@ -431,12 +431,12 @@ class AgyCoachSession:
             )
             lines.append(
                 "严格遵守：\n"
-                "1. 若本轮提供了小地图图片路径，务必先用 read_file 查看该图片（优先使用 medium 分辨率），"
-                "注意图片若是左右拼接图，左侧是约8秒前、右侧是当前，用于判断敌我动向与兵线推进方向。\n"
+                "1. 若本轮提供了全屏游戏截图路径，务必先用 read_file 查看该图（使用 high 分辨率），"
+                "同时结合主画面（兵线形态、血蓝与大招状态、视野）以及右下角小地图（双方全图站位、人数差、资源点动向）做判断。\n"
                 "2. direction 必须 <= 24 个中文字符，直接给明确动作（例如：推完中线抢小龙河道视野，别去上路）。\n"
-                "3. reason 必须 <= 30 个中文字符，点明核心依据（敌方位置/人数差/龙时间/装备差）。\n"
+                "3. reason 必须 <= 30 个中文字符，点明核心依据（敌方位置/人数差/兵线/龙时间/装备差）。\n"
                 "4. 若当前局势平稳、与上条建议大方向一致且非玩家手动询问，设置 should_notify=false。\n"
-                "5. 严禁编造小地图和战况数据里没有的信息。"
+                "5. 严禁编造游戏画面和战况数据里没有的信息。"
             )
             if self._pregame_plan is not None and self._pregame_plan.role_identity:
                 p = self._pregame_plan
@@ -459,10 +459,10 @@ class AgyCoachSession:
             lines.append("【阶段】玩家手动热键询问：必须给出当前最该立刻执行的大方向，设为 should_notify=true。")
 
         lines.append(f"【触发原因】{trigger_reason}")
-        if minimap_path is not None and minimap_path.exists():
-            lines.append(f"【小地图截图路径】{minimap_path.resolve()} （请先调用 read_file 查看再决策）")
+        if screen_path is not None and screen_path.exists():
+            lines.append(f"【全屏游戏截图路径】{screen_path.resolve()} （请先调用 read_file 查看全屏主画面与右下角小地图再决策）")
         else:
-            lines.append("【小地图截图】本轮未截取小地图，请仅基于实时战况数据做宏观推演。")
+            lines.append("【游戏截图】本轮未截取画面（游戏不在前台），请仅基于实时战况数据做宏观推演。")
         lines.append(f"【实时战况JSON】{compact_json}")
         return "\n".join(lines)
 
