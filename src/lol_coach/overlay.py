@@ -591,6 +591,7 @@ class ClickThroughOverlay:
 
         self._set_detail_rows(
             [
+                ("技能核心", "#C084FC", plan.skill_tips),
                 ("前期 0-14m", "#38BDF8", plan.early_game),
                 ("中期 14-25m", "#34D399", plan.mid_game),
                 ("后期 25m+", "#FBBF24", plan.late_game),
@@ -641,6 +642,7 @@ class ClickThroughOverlay:
             # Section 1: Pinned Pre-game Tactical Plan (if available)
             if plan is not None:
                 for tag, tag_fg, body in (
+                    ("技能核心", "#C084FC", plan.skill_tips),
                     ("前期 0-14m", "#38BDF8", plan.early_game),
                     ("中期 14-25m", "#34D399", plan.mid_game),
                     ("后期 25m+", "#FBBF24", plan.late_game),

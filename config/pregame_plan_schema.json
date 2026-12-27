@@ -5,6 +5,10 @@
       "type": "string",
       "description": "Your core identity/role in this specific 10-champion matchup in Simplified Chinese, <= 34 chars."
     },
+    "skill_tips": {
+      "type": "string",
+      "description": "Core champion ability usage, key combos, passive/reset mechanics, and which key skill to hold against enemy threats (Q/W/E/R), in Simplified Chinese, <= 56 chars."
+    },
     "early_game": {
       "type": "string",
       "description": "What to focus on in early game (0-14 min: laning, wave, grubs/first dragon), <= 38 chars."
@@ -28,6 +32,7 @@
   },
   "required": [
     "role_identity",
+    "skill_tips",
     "early_game",
     "mid_game",
     "late_game",

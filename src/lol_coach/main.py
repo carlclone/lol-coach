@@ -78,6 +78,7 @@ def _log_pregame_plan(plan: PreGamePlan, champion: str) -> None:
     logger.info(
         "[局前战术简报 %s %.1fs]\n"
         "  身份定位: %s\n"
+        "  技能核心: %s\n"
         "  前期(0-14m): %s\n"
         "  中期(14-25m): %s\n"
         "  后期(25m+): %s\n"
@@ -85,6 +86,7 @@ def _log_pregame_plan(plan: PreGamePlan, champion: str) -> None:
         champion or "?",
         plan.duration_sec,
         plan.role_identity,
+        plan.skill_tips,
         plan.early_game,
         plan.mid_game,
         plan.late_game,
@@ -650,6 +652,7 @@ def _cmd_preview_overlay(cfg: AppConfig, seconds: float) -> int:
         overlay.show_pregame_plan(
             PreGamePlan(
                 role_identity="中期节奏发动机与二次抓单手（配合泰坦/佛耶戈控图）",
+                skill_tips="W加速走位骗发条Q，E闪/R接近贴脸保命中；始终留一段R防盲僧踢回与鳄鱼闪W",
                 early_game="抢2级线权压发条，6级后优先帮佛耶戈控第一波巢虫与河道蟹",
                 mid_game="下路换线后转边线单带，利用大招机动性先推线再靠中控二三条小龙",
                 late_game="围绕大龙区做绕后视野，先手魅惑逼金克丝闪现或直接秒C",
@@ -744,6 +747,7 @@ def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: b
         else:
             plan = PreGamePlan(
                 role_identity="中期节奏发动机与侧翼抓单核心（配合佛耶戈+泰坦联动）",
+                skill_tips="W加速拉扯打AQ换血，R贴脸起手提E命中率；团战至少捏一段R防盲僧踢回",
                 early_game="抢中路线权压发条，6级后游走上下帮打野控巢虫与第一条小龙",
                 mid_game="换线后推边线转中路先手抓单，帮辅助抢二三条小龙河道视野",
                 late_game="围绕大龙做侧翼视野，逼团前先手魅惑消耗或秒掉敌方无位移双C",
@@ -752,6 +756,8 @@ def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: b
             )
         print(f"\n=== 局前战术简报（{draft_final.my_champion} · {plan.duration_sec:.1f}s）===")
         print(f"身份定位：{plan.role_identity}")
+        if plan.skill_tips:
+            print(f"技能核心：{plan.skill_tips}")
         print(f"前期(0-14m)：{plan.early_game}")
         print(f"中期(14-25m)：{plan.mid_game}")
         print(f"后期(25m+)：{plan.late_game}")

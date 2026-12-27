@@ -101,6 +101,7 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
 
     fake_plan_json = {
         "role_identity": "中期节奏发动机与侧翼抓单核心",
+        "skill_tips": "W加速拉扯接R贴脸保E命中，始终留一段R防盲僧踢回",
         "early_game": "抢中线权帮打野控巢虫与首条小龙",
         "mid_game": "转边线推线靠中控二三条小龙视野",
         "late_game": "围绕大龙侧翼魅惑逼金克丝闪现",
@@ -110,6 +111,7 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
     with patch("lol_coach.agy_bridge._run_oneshot_json", return_value=(fake_plan_json, 2.0, "")):
         plan = advisor.generate_plan_from_draft(_sample_mock_champ_select(finalized=True))
     assert plan.role_identity == "中期节奏发动机与侧翼抓单核心"
+    assert "留一段R" in plan.skill_tips
     assert "金克丝" in plan.teamfight_plan
 
     # Hand off pre-game plan into in-game session and preserve across reset_match(keep_pregame_plan=True)
@@ -127,6 +129,7 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
         is_manual=False,
     )
     assert "身份定位：中期节奏发动机与侧翼抓单核心" in prompt
+    assert "技能核心：W加速拉扯接R贴脸保E命中，始终留一段R防盲僧踢回" in prompt
     assert "团战打法：等前排吃发条大招后再R进场盯金克丝，防盲僧踢回" in prompt
 
 

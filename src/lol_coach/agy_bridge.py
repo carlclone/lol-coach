@@ -53,6 +53,7 @@ class PreGamePlan:
     late_game: str
     teamfight_plan: str
     compact_memory: str
+    skill_tips: str = ""
     duration_sec: float = 0.0
     raw_error: str = ""
 
@@ -213,11 +214,12 @@ class AgyPreGameAdvisor:
             f"你是王者段位英雄联盟战术教练。现在处于【{source_label}】，请基于双方 10 人完整阵容，"
             "为玩家生成一份结构化、可直接照做的本局战术简报：\n"
             "1. role_identity：明确玩家在这套 10 人阵容里的核心身份定位（如主C/副C/开团先手/边线单带/保排反手）。\n"
-            "2. early_game（0-14分钟）：对线权、兵线处理、巢虫/第一条小龙与打野联动思路。\n"
-            "3. mid_game（14-25分钟）：转线归属（中路/边路）、控视野与二三条小龙/先锋节奏。\n"
-            "4. late_game（25分钟后）：大龙/远古龙博弈与最终赢游戏条件。\n"
-            "5. teamfight_plan：团战站位、进场时机、优先集火或保护对象、最需防备的敌方关键技能。\n"
-            "6. compact_memory：压缩成 1~2 句话供局中实时 AI 继承记忆。\n"
+            "2. skill_tips：本英雄最核心的技能用法提示（Q/W/E/R/被动核心连招、机制细节，以及针对敌方阵容必须捏住的关键技能）。\n"
+            "3. early_game（0-14分钟）：对线权、兵线处理、巢虫/第一条小龙与打野联动思路。\n"
+            "4. mid_game（14-25分钟）：转线归属（中路/边路）、控视野与二三条小龙/先锋节奏。\n"
+            "5. late_game（25分钟后）：大龙/远古龙博弈与最终赢游戏条件。\n"
+            "6. teamfight_plan：团战站位、进场时机、优先集火或保护对象、最需防备的敌方关键技能。\n"
+            "7. compact_memory：压缩成 1~2 句话供局中实时 AI 继承记忆。\n"
             "所有内容必须紧扣具体英雄互动，极度精炼、不说套话。\n"
             f"【双方阵容JSON】{lineup_json}"
         )
@@ -242,6 +244,7 @@ class AgyPreGameAdvisor:
 
         return PreGamePlan(
             role_identity=str(data.get("role_identity", "")).strip(),
+            skill_tips=str(data.get("skill_tips", "")).strip(),
             early_game=str(data.get("early_game", "")).strip(),
             mid_game=str(data.get("mid_game", "")).strip(),
             late_game=str(data.get("late_game", "")).strip(),
@@ -440,14 +443,21 @@ class AgyCoachSession:
             )
             if self._pregame_plan is not None and self._pregame_plan.role_identity:
                 p = self._pregame_plan
-                lines.append(
-                    "【本局局前既定战术】\n"
-                    f"- 身份定位：{p.role_identity}\n"
-                    f"- 前期(0-14m)：{p.early_game}\n"
-                    f"- 中期(14-25m)：{p.mid_game}\n"
-                    f"- 后期(25m+)：{p.late_game}\n"
-                    f"- 团战打法：{p.teamfight_plan}"
+                plan_lines = [
+                    "【本局局前既定战术】",
+                    f"- 身份定位：{p.role_identity}",
+                ]
+                if p.skill_tips:
+                    plan_lines.append(f"- 技能核心：{p.skill_tips}")
+                plan_lines.extend(
+                    [
+                        f"- 前期(0-14m)：{p.early_game}",
+                        f"- 中期(14-25m)：{p.mid_game}",
+                        f"- 后期(25m+)：{p.late_game}",
+                        f"- 团战打法：{p.teamfight_plan}",
+                    ]
                 )
+                lines.append("\n".join(plan_lines))
             elif self._opening_plan:
                 lines.append(f"【本局前期既定思路】{self._opening_plan}")
             if self._last_direction:
