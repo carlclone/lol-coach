@@ -16,7 +16,13 @@ from lol_coach.agy_bridge import (
     _parse_json_fallback,
     build_agy_env,
 )
-from lol_coach.archive import MatchArchiveManager
+from lol_coach.archive import (
+    MatchArchiveManager,
+    delete_archived_match,
+    list_archived_matches,
+    load_archived_match,
+    resolve_archived_frame,
+)
 from lol_coach.collector import parse_all_game_data
 from lol_coach.config import AgyConfig, ArchiveConfig, OverlayConfig, TriggerConfig, load_config
 from lol_coach.lcu_client import _discover_from_ux_logs
@@ -46,6 +52,9 @@ def test_load_default_config_for_1680x1050_and_proxy() -> None:
     assert cfg.archive.enabled is True
     assert cfg.archive.archive_frames is True
     assert cfg.archive.matches_dir.name == "matches"
+    assert cfg.ui.host == "127.0.0.1"
+    assert cfg.ui.port == 8765
+    assert cfg.ui.auto_open_browser is True
 
     env = build_agy_env(cfg.agy)
     assert env["HTTP_PROXY"] == "http://127.0.0.1:7890"
@@ -462,3 +471,164 @@ def test_match_archive_dodged_pregame_and_midgame_interrupt(tmp_path: Path) -> N
     interrupted_data = json.loads((closed_dir / "match.json").read_text(encoding="utf-8"))
     assert interrupted_data["status"] == "interrupted"
     assert interrupted_data["final_summary"]["me"]["kills"] == 4
+
+
+def test_archive_query_helpers_and_path_traversal_guard(tmp_path: Path) -> None:
+    matches_dir = tmp_path / "matches"
+    archive_cfg = ArchiveConfig(enabled=True, matches_dir=matches_dir, archive_frames=True)
+    agy_cfg = AgyConfig(model="gemini-4-hydrogen-medium")
+    mgr = MatchArchiveManager(archive_cfg, agy_cfg)
+
+    # Create a Chinese-named draft archive to verify UTF-8 URL encoding/decoding
+    draft = _sample_mock_champ_select(finalized=True)
+    plan = PreGamePlan(
+        role_identity="中期节奏核",
+        skill_tips="留一段R防踢回",
+        early_game="抢线控巢虫",
+        mid_game="转边线控小龙",
+        late_game="大龙区先手",
+        teamfight_plan="侧翼盯金克丝",
+        compact_memory="中期节奏核",
+        duration_sec=1.5,
+    )
+    match_dir = mgr.record_pregame_plan(plan, source="champ_select", champion="阿狸", draft=draft)
+    assert match_dir is not None
+    mgr.finish_pregame_only("phase:Lobby")
+
+    listed = list_archived_matches(matches_dir)
+    assert len(listed) == 1
+    assert listed[0]["match_id"] == match_dir.name
+    assert listed[0]["champion"] == "阿狸"
+    assert listed[0]["has_pregame_plan"] is True
+
+    detail = load_archived_match(matches_dir, match_dir.name)
+    assert detail is not None
+    assert detail["pregame_plan"]["role_identity"] == "中期节奏核"
+    assert "# 对局分析记录：阿狸" in detail["report_md"]
+
+    # Path traversal attempts must be rejected
+    assert load_archived_match(matches_dir, "../matches") is None
+    assert resolve_archived_frame(matches_dir, match_dir.name, "../match.json") is None
+    assert delete_archived_match(matches_dir, "../matches") is False
+
+    # Valid deletion removes folder
+    assert delete_archived_match(matches_dir, match_dir.name) is True
+    assert list_archived_matches(matches_dir) == []
+
+
+def test_web_ui_server_end_to_end_apis(tmp_path: Path) -> None:
+    import httpx
+    from dataclasses import replace
+    from lol_coach.web_ui import CoachWebApp
+
+    base_cfg = load_config()
+    cfg = replace(
+        base_cfg,
+        archive=ArchiveConfig(enabled=True, matches_dir=tmp_path / "matches", archive_frames=True),
+    )
+
+    class _FakeController:
+        def __init__(self) -> None:
+            self.running = False
+            self.actions: list[str] = []
+
+        def start(self) -> dict:
+            self.running = True
+            self.actions.append("start")
+            return {"ok": True, "pid": 4242}
+
+        def stop(self) -> dict:
+            self.running = False
+            self.actions.append("stop")
+            return {"ok": True}
+
+        def trigger_analyze(self) -> dict:
+            if not self.running:
+                return {"ok": False, "error": "not running"}
+            self.actions.append("analyze")
+            return {"ok": True}
+
+        def toggle_overlay_panel(self) -> dict:
+            if not self.running:
+                return {"ok": False, "error": "not running"}
+            self.actions.append("toggle_panel")
+            return {"ok": True}
+
+        def status(self) -> dict:
+            return {
+                "running": self.running,
+                "pid": 4242 if self.running else None,
+                "started_at": "2026-12-27T21:00:00+08:00" if self.running else "",
+                "last_exit_code": None,
+                "logs": [{"time": "21:00:00", "level": "info", "text": "ready"}],
+            }
+
+    fake_ctrl = _FakeController()
+    app = CoachWebApp(cfg, controller=fake_ctrl)  # type: ignore[arg-type]
+    host, port = app.start(host="127.0.0.1", port=0)
+    base_url = f"http://{host}:{port}"
+
+    try:
+        with httpx.Client(base_url=base_url, trust_env=False, timeout=5.0) as client:
+            # 1. Static assets
+            r_idx = client.get("/")
+            assert r_idx.status_code == 200
+            assert "LoL Macro Coach" in r_idx.text
+            assert client.get("/assets/styles.css").status_code == 200
+            assert client.get("/assets/app.js").status_code == 200
+
+            # 2. Initial status & empty matches
+            r_status = client.get("/api/status")
+            assert r_status.status_code == 200
+            assert r_status.json()["coach"]["running"] is False
+
+            r_empty = client.get("/api/matches")
+            assert r_empty.status_code == 200
+            assert r_empty.json()["matches"] == []
+
+            # 3. Create demo archive via API
+            r_demo = client.post("/api/matches/demo")
+            assert r_demo.status_code == 201
+            match_id = r_demo.json()["match_id"]
+            assert match_id
+
+            # 4. List & detail & frame image & markdown download
+            r_list = client.get("/api/matches")
+            assert r_list.status_code == 200
+            body_list = r_list.json()
+            assert body_list["summary"]["total_matches"] == 1
+            assert body_list["summary"]["total_frames"] == 3
+
+            r_detail = client.get(f"/api/matches/{match_id}")
+            assert r_detail.status_code == 200
+            detail = r_detail.json()
+            assert detail["player"]["champion"] == "Ahri"
+            assert detail["result"] == "Win"
+            assert len(detail["analyses"]) == 4
+            shot_url = detail["analyses"][0]["screenshot_url"]
+            assert shot_url.startswith(f"/api/matches/{match_id}/frames/")
+
+            r_img = client.get(shot_url)
+            assert r_img.status_code == 200
+            assert r_img.headers["content-type"].startswith("image/")
+            assert len(r_img.content) > 1000
+
+            r_md = client.get(f"/api/matches/{match_id}/report.md")
+            assert r_md.status_code == 200
+            assert "# 对局分析记录：Ahri" in r_md.text
+
+            # 5. Coach start / analyze / toggle / stop controls
+            assert client.post("/api/coach/analyze").status_code == 409
+            assert client.post("/api/coach/start").status_code == 200
+            assert client.post("/api/coach/analyze").status_code == 200
+            assert client.post("/api/coach/toggle-panel").status_code == 200
+            assert client.post("/api/coach/stop").status_code == 200
+            assert fake_ctrl.actions == ["start", "analyze", "toggle_panel", "stop"]
+
+            # 6. Delete match archive
+            r_del = client.delete(f"/api/matches/{match_id}")
+            assert r_del.status_code == 200
+            assert client.get(f"/api/matches/{match_id}").status_code == 404
+    finally:
+        app.stop()
+

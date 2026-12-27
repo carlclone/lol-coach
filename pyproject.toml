@@ -13,6 +13,7 @@ dependencies = [
 
 [project.scripts]
 lol-coach = "lol_coach.main:cli"
+lol-coach-ui = "lol_coach.main:cli_ui"
 
 [dependency-groups]
 dev = [

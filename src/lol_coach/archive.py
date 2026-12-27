@@ -9,6 +9,7 @@ import re
 import shutil
 import threading
 from typing import Any
+from urllib.parse import quote
 
 from lol_coach.agy_bridge import ChampPickAdvice, CoachDecision, PreGamePlan
 from lol_coach.collector import GameSnapshot, PlayerSummary, format_game_time
@@ -758,3 +759,204 @@ class MatchArchiveManager:
         self._record = None
         self._latest_snapshot = None
         self._has_live_started = False
+
+
+def _is_safe_segment(value: str) -> bool:
+    if not value or value in {".", ".."}:
+        return False
+    if "/" in value or "\\" in value or "\x00" in value:
+        return False
+    return Path(value).name == value
+
+
+def resolve_match_dir(matches_dir: Path, match_id: str) -> Path | None:
+    """Resolve a match archive directory safely without allowing path traversal."""
+    if not _is_safe_segment(match_id):
+        return None
+    root = matches_dir.resolve()
+    cand = (root / match_id).resolve()
+    if cand.parent != root or not cand.is_dir():
+        return None
+    return cand
+
+
+def resolve_archived_frame(matches_dir: Path, match_id: str, filename: str) -> Path | None:
+    """Resolve an archived screenshot file inside `<matches_dir>/<match_id>/frames/`."""
+    if not _is_safe_segment(filename):
+        return None
+    match_dir = resolve_match_dir(matches_dir, match_id)
+    if match_dir is None:
+        return None
+    frames_root = (match_dir / "frames").resolve()
+    target = (frames_root / filename).resolve()
+    if target.parent != frames_root or not target.is_file():
+        return None
+    return target
+
+
+def _summarize_match_record(match_dir: Path, record: dict[str, Any]) -> dict[str, Any]:
+    player = record.get("player") or {}
+    game = record.get("game") or {}
+    stats = record.get("stats") or {}
+    analyses = record.get("analyses") or []
+    summary = record.get("final_summary") or record.get("opening_lineup") or {}
+    me = summary.get("me") if isinstance(summary, dict) else None
+
+    status_raw = str(record.get("status", "")).strip()
+    result_raw = str(record.get("result", "")).strip()
+
+    latest_direction = ""
+    latest_game_time = ""
+    for item in reversed(analyses):
+        dec = item.get("decision") or {}
+        direction = str(dec.get("direction", "")).strip()
+        if direction:
+            latest_direction = direction
+            latest_game_time = str(item.get("game_time", "")).strip()
+            break
+
+    kda_text = ""
+    kills = deaths = assists = cs = level = 0
+    if isinstance(me, dict) and me:
+        kills = int(me.get("kills", 0) or 0)
+        deaths = int(me.get("deaths", 0) or 0)
+        assists = int(me.get("assists", 0) or 0)
+        cs = int(me.get("cs", 0) or 0)
+        level = int(me.get("level", 1) or 1)
+        kda_text = f"{kills}/{deaths}/{assists}"
+
+    plan = record.get("pregame_plan")
+    draft = record.get("draft") or {}
+
+    return {
+        "match_id": str(record.get("match_id") or match_dir.name),
+        "dir_path": str(match_dir),
+        "status": status_raw,
+        "status_label": _STATUS_LABELS.get(status_raw, status_raw or "未知"),
+        "end_reason": str(record.get("end_reason", "")),
+        "result": result_raw,
+        "result_label": _RESULT_LABELS.get(result_raw.lower(), result_raw) if result_raw else "",
+        "created_at": str(record.get("created_at", "")),
+        "live_started_at": str(record.get("live_started_at", "")),
+        "ended_at": str(record.get("ended_at", "")),
+        "model": str(record.get("model", "")),
+        "champion": str(player.get("champion") or "待选英雄"),
+        "position": str(player.get("position", "")),
+        "position_label": str(player.get("position_label") or player.get("position") or "未知分路"),
+        "side": str(player.get("side", "")),
+        "mode": str(game.get("mode") or "DRAFT"),
+        "duration_sec": float(game.get("duration_sec", 0.0) or 0.0),
+        "duration_text": str(game.get("duration_text", "")),
+        "kda": kda_text,
+        "kills": kills,
+        "deaths": deaths,
+        "assists": assists,
+        "cs": cs,
+        "level": level,
+        "score": str(summary.get("score", "")) if isinstance(summary, dict) else "",
+        "item_gold_diff": int(summary.get("item_gold_diff", 0) or 0) if isinstance(summary, dict) else 0,
+        "has_pregame_plan": bool(isinstance(plan, dict) and plan.get("role_identity")),
+        "has_draft_picks": bool(draft.get("pick_recommendations")),
+        "has_report_md": (match_dir / "report.md").is_file(),
+        "latest_direction": latest_direction,
+        "latest_game_time": latest_game_time,
+        "stats": {
+            "total_analyses": int(stats.get("total_analyses", len(analyses)) or 0),
+            "notified_count": int(stats.get("notified_count", 0) or 0),
+            "manual_count": int(stats.get("manual_count", 0) or 0),
+            "error_count": int(stats.get("error_count", 0) or 0),
+            "archived_frames_count": int(stats.get("archived_frames_count", 0) or 0),
+            "avg_latency_sec": float(stats.get("avg_latency_sec", 0.0) or 0.0),
+        },
+    }
+
+
+def list_archived_matches(matches_dir: Path) -> list[dict[str, Any]]:
+    """Scan `matches_dir` and return newest-first summaries for all valid match archives."""
+    if not matches_dir.exists() or not matches_dir.is_dir():
+        return []
+
+    items: list[dict[str, Any]] = []
+    for entry in matches_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        json_path = entry / "match.json"
+        if not json_path.is_file():
+            continue
+        try:
+            record = json.loads(json_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Skipping unreadable match archive %s: %s", json_path, exc)
+            continue
+        if not isinstance(record, dict):
+            continue
+        items.append(_summarize_match_record(entry, record))
+
+    items.sort(key=lambda m: (m.get("created_at", ""), m.get("match_id", "")), reverse=True)
+    return items
+
+
+def load_archived_match(matches_dir: Path, match_id: str) -> dict[str, Any] | None:
+    """Load full detail payload for a single archived match, enriched with frame URLs and Markdown."""
+    match_dir = resolve_match_dir(matches_dir, match_id)
+    if match_dir is None:
+        return None
+    json_path = match_dir / "match.json"
+    if not json_path.is_file():
+        return None
+    try:
+        record = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to read match archive %s: %s", json_path, exc)
+        return None
+    if not isinstance(record, dict):
+        return None
+
+    md_path = match_dir / "report.md"
+    if md_path.is_file():
+        try:
+            report_md = md_path.read_text(encoding="utf-8")
+        except OSError:
+            report_md = render_match_markdown(record)
+    else:
+        report_md = render_match_markdown(record)
+
+    enriched = dict(record)
+    enriched["match_id"] = match_dir.name
+    enriched["dir_path"] = str(match_dir)
+    status_raw = str(enriched.get("status", "")).strip()
+    result_raw = str(enriched.get("result", "")).strip()
+    enriched["status_label"] = _STATUS_LABELS.get(status_raw, status_raw or "未知")
+    enriched["result_label"] = _RESULT_LABELS.get(result_raw.lower(), result_raw) if result_raw else ""
+    enriched["report_md"] = report_md
+
+    enriched_analyses: list[dict[str, Any]] = []
+    for raw_item in enriched.get("analyses") or []:
+        if not isinstance(raw_item, dict):
+            continue
+        item = dict(raw_item)
+        shot_rel = str(item.get("screenshot") or "").strip()
+        shot_name = Path(shot_rel).name if shot_rel else ""
+        frame_file = resolve_archived_frame(matches_dir, match_dir.name, shot_name) if shot_name else None
+        item["screenshot_filename"] = shot_name if frame_file is not None else ""
+        item["screenshot_exists"] = frame_file is not None
+        item["screenshot_url"] = (
+            f"/api/matches/{quote(match_dir.name, safe='')}/frames/{quote(shot_name, safe='')}"
+            if frame_file is not None
+            else ""
+        )
+        enriched_analyses.append(item)
+
+    enriched["analyses"] = enriched_analyses
+    return enriched
+
+
+def delete_archived_match(matches_dir: Path, match_id: str) -> bool:
+    """Safely delete an archived match directory."""
+    match_dir = resolve_match_dir(matches_dir, match_id)
+    if match_dir is None:
+        return False
+    shutil.rmtree(match_dir)
+    logger.info("Deleted match archive: %s", match_dir)
+    return True
+

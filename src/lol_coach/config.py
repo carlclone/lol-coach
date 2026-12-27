@@ -95,6 +95,13 @@ class ArchiveConfig:
 
 
 @dataclass(slots=True)
+class UiConfig:
+    host: str = "127.0.0.1"
+    port: int = 8765
+    auto_open_browser: bool = True
+
+
+@dataclass(slots=True)
 class AppConfig:
     root_dir: Path
     display: DisplayConfig
@@ -105,6 +112,8 @@ class AppConfig:
     trigger: TriggerConfig
     live_api: LiveApiConfig
     archive: ArchiveConfig
+    ui: UiConfig = field(default_factory=UiConfig)
+    config_path: Path | None = None
 
 
 def _resolve_path(root_dir: Path, raw_path: str | Path) -> Path:
@@ -162,6 +171,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     archive_raw = dict(raw.get("archive", {}))
     matches_dir = _resolve_path(root_dir, archive_raw.pop("matches_dir", "runtime/matches"))
     archive = ArchiveConfig(matches_dir=matches_dir, **archive_raw)
+    ui = UiConfig(**raw.get("ui", {}))
 
     return AppConfig(
         root_dir=root_dir,
@@ -173,4 +183,6 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         trigger=trigger,
         live_api=live_api,
         archive=archive,
+        ui=ui,
+        config_path=cfg_file if cfg_file.exists() else None,
     )

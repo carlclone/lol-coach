@@ -1,0 +1,1143 @@
+(() => {
+  "use strict";
+
+  const state = {
+    matches: [],
+    summary: { total_matches: 0, total_analyses: 0, total_frames: 0, wins: 0, losses: 0, in_progress: 0 },
+    matchesDir: "",
+    selectedMatchId: null,
+    selectedDetail: null,
+    activeTab: "overview", // overview | timeline | pregame | scoreboard | markdown
+    listFilter: "all", // all | live | win | lose | frames
+    listSearch: "",
+    timelineFilter: "all", // all | notified | manual | frames | silent | error
+    timelineSearch: "",
+    timelineDesc: false,
+    coachRunning: false,
+    activeMatchId: "",
+    logsOpen: false,
+    pendingDeleteId: null,
+    lightbox: {
+      open: false,
+      items: [],
+      index: 0,
+      scale: 1,
+      mode: "fit", // fit | actual | custom
+      tx: 0,
+      ty: 0,
+      dragging: false,
+      dragStartX: 0,
+      dragStartY: 0,
+    },
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(str) {
+    if (str === null || str === undefined) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function showToast(msg, kind = "ok") {
+    const stack = $("toast-stack");
+    const el = document.createElement("div");
+    el.className = `toast ${kind}`;
+    el.textContent = msg;
+    stack.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transition = "opacity 0.2s";
+      setTimeout(() => el.remove(), 220);
+    }, 2800);
+  }
+
+  async function api(path, options = {}) {
+    const res = await fetch(path, {
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    const text = await res.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { error: text };
+    }
+    if (!res.ok) {
+      throw new Error(data.error || `请求失败 (${res.status})`);
+    }
+    return data;
+  }
+
+  function formatShortDate(iso) {
+    if (!iso) return "--";
+    const s = String(iso).replace("T", " ");
+    return s.slice(5, 16);
+  }
+
+  function formatFullDate(iso) {
+    if (!iso) return "--";
+    return String(iso).replace("T", " ").slice(0, 19);
+  }
+
+  function formatGoldDiff(diff) {
+    const n = Number(diff || 0);
+    if (n > 0) return `+${n}`;
+    return String(n);
+  }
+
+  function resultBadgeHtml(match) {
+    const res = String(match.result || "").toLowerCase();
+    const status = String(match.status || "");
+    if (status === "in_game") return `<span class="tag tag-live">对局进行中</span>`;
+    if (status === "pregame") return `<span class="tag tag-draft">选人阶段</span>`;
+    if (res === "win") return `<span class="tag tag-win">胜利</span>`;
+    if (res === "lose" || res === "loss") return `<span class="tag tag-lose">失败</span>`;
+    if (status === "ended_in_champ_select") return `<span class="tag tag-draft">选人结束</span>`;
+    if (status === "interrupted") return `<span class="tag tag-warn">中途保存</span>`;
+    return `<span class="tag tag-neutral">${esc(match.status_label || "已完成")}</span>`;
+  }
+
+  function urgencyInfo(dec) {
+    if (dec && dec.raw_error) {
+      return { cls: "urg-error", badgeCls: "tag-lose", label: "分析失败" };
+    }
+    const u = String((dec && dec.urgency) || "medium").toLowerCase();
+    if (u === "high") return { cls: "urg-high", badgeCls: "tag-high", label: "高紧急" };
+    if (u === "low") return { cls: "urg-low", badgeCls: "tag-low", label: "低优先" };
+    return { cls: "urg-medium", badgeCls: "tag-medium", label: "常规" };
+  }
+
+  function heroInitial(name) {
+    const s = String(name || "?").trim();
+    return s ? s.slice(0, 1).toUpperCase() : "?";
+  }
+
+  // ---------------- Status & Live Coach ----------------
+
+  async function refreshStatus() {
+    try {
+      const data = await api("/api/status");
+      const coach = data.coach || {};
+      const cfg = data.config || {};
+      state.coachRunning = Boolean(coach.running);
+      state.activeMatchId = data.active_match_id || "";
+
+      const pill = $("coach-status-pill");
+      const text = $("coach-status-text");
+      const toggleBtn = $("btn-coach-toggle");
+      const toggleLbl = $("btn-coach-toggle-label");
+      const manualBtn = $("btn-manual-analyze");
+      const overlayBtn = $("btn-toggle-overlay");
+
+      if (state.coachRunning) {
+        if (data.active_match_status === "in_game") {
+          pill.dataset.state = "live";
+          text.textContent = `对局监听中 · PID ${coach.pid}`;
+        } else if (data.active_match_status === "pregame") {
+          pill.dataset.state = "live";
+          text.textContent = `选人阶段 · PID ${coach.pid}`;
+        } else {
+          pill.dataset.state = "running";
+          text.textContent = `教练运行中 · PID ${coach.pid}`;
+        }
+        toggleBtn.classList.remove("btn-primary");
+        toggleBtn.classList.add("btn-stop");
+        toggleBtn.querySelector(".btn-icon").textContent = "■";
+        toggleLbl.textContent = "停止实时教练";
+        manualBtn.disabled = false;
+        overlayBtn.disabled = false;
+      } else {
+        pill.dataset.state = "stopped";
+        text.textContent = "实时教练未启动";
+        toggleBtn.classList.remove("btn-stop");
+        toggleBtn.classList.add("btn-primary");
+        toggleBtn.querySelector(".btn-icon").textContent = "▶";
+        toggleLbl.textContent = "启动实时教练";
+        manualBtn.disabled = true;
+        overlayBtn.disabled = true;
+      }
+
+      $("kbd-hotkey").textContent = cfg.hotkey || "F8";
+      $("kbd-plan-hotkey").textContent = cfg.plan_hotkey || "F7";
+      $("config-subtitle").textContent = `模型: ${cfg.model || "-"} · 代理: ${cfg.http_proxy || "直连"}`;
+      if (cfg.matches_dir) {
+        $("empty-matches-dir").textContent = cfg.matches_dir;
+      }
+
+      renderLogs(coach.logs || [], coach);
+    } catch (err) {
+      console.error("refreshStatus failed:", err);
+    }
+  }
+
+  function renderLogs(logs, coach) {
+    $("log-count-badge").textContent = String(logs.length);
+    $("log-meta-info").textContent = coach.running
+      ? `PID ${coach.pid} · 启动于 ${formatShortDate(coach.started_at)}`
+      : coach.last_exit_code !== null && coach.last_exit_code !== undefined
+      ? `上次退出码 ${coach.last_exit_code}`
+      : "未运行";
+
+    const box = $("log-lines");
+    const wasAtBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+    if (!logs.length) {
+      box.innerHTML = `<div class="muted">暂无日志。点击「启动实时教练」后将在此实时显示监听状态与分析输出。</div>`;
+      return;
+    }
+    box.innerHTML = logs
+      .map(
+        (item) =>
+          `<div class="log-line level-${esc(item.level || "info")}"><span class="log-time">${esc(
+            item.time
+          )}</span><span>${esc(item.text)}</span></div>`
+      )
+      .join("");
+    if (wasAtBottom) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  // ---------------- Match List ----------------
+
+  async function refreshMatches({ keepSelection = true, reloadDetail = false } = {}) {
+    const data = await api("/api/matches");
+    state.matches = data.matches || [];
+    state.summary = data.summary || state.summary;
+    state.matchesDir = data.matches_dir || "";
+
+    $("kpi-total-matches").textContent = String(state.summary.total_matches || 0);
+    $("kpi-total-analyses").textContent = String(state.summary.total_analyses || 0);
+    $("kpi-total-frames").textContent = String(state.summary.total_frames || 0);
+
+    if (state.matches.length === 0) {
+      state.selectedMatchId = null;
+      state.selectedDetail = null;
+      renderMatchList();
+      $("empty-state").classList.remove("hidden");
+      $("match-detail").classList.add("hidden");
+      return;
+    }
+
+    $("empty-state").classList.add("hidden");
+    $("match-detail").classList.remove("hidden");
+
+    const exists = state.matches.some((m) => m.match_id === state.selectedMatchId);
+    if (!keepSelection || !exists) {
+      state.selectedMatchId = state.matches[0].match_id;
+      reloadDetail = true;
+    }
+
+    renderMatchList();
+    if (reloadDetail && state.selectedMatchId) {
+      await loadMatchDetail(state.selectedMatchId);
+    }
+  }
+
+  function getFilteredMatches() {
+    const q = state.listSearch.trim().toLowerCase();
+    return state.matches.filter((m) => {
+      if (state.listFilter === "live" && !["pregame", "in_game"].includes(m.status)) return false;
+      if (state.listFilter === "win" && String(m.result || "").toLowerCase() !== "win") return false;
+      if (state.listFilter === "lose" && !["lose", "loss"].includes(String(m.result || "").toLowerCase())) {
+        return false;
+      }
+      if (state.listFilter === "frames" && !(m.stats && m.stats.archived_frames_count > 0)) return false;
+      if (!q) return true;
+      const hay = [
+        m.match_id,
+        m.champion,
+        m.position_label,
+        m.mode,
+        m.latest_direction,
+        m.result_label,
+        m.status_label,
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  function renderMatchList() {
+    const container = $("match-list");
+    const items = getFilteredMatches();
+    if (!items.length) {
+      container.innerHTML = `<div class="match-list-empty">${
+        state.matches.length ? "没有符合筛选条件的对局记录" : "暂无归档对局"
+      }</div>`;
+      return;
+    }
+
+    container.innerHTML = items
+      .map((m) => {
+        const selected = m.match_id === state.selectedMatchId ? "selected" : "";
+        const kdaTxt = m.kda ? `KDA ${m.kda}` : "选人记录";
+        const durTxt = m.duration_text || "--:--";
+        const preview = m.latest_direction
+          ? `<div class="match-item-preview" title="${esc(m.latest_direction)}">[${esc(
+              m.latest_game_time || "--:--"
+            )}] ${esc(m.latest_direction)}</div>`
+          : "";
+        return `
+          <button class="match-item ${selected}" type="button" data-match-id="${esc(m.match_id)}">
+            <div class="match-item-top">
+              <div class="match-hero-group">
+                <div class="hero-avatar">${esc(heroInitial(m.champion))}</div>
+                <div style="min-width:0">
+                  <div class="match-hero-name">${esc(m.champion)}</div>
+                  <div class="match-sub-meta">
+                    <span>${esc(m.position_label)}</span>
+                    <span>·</span>
+                    <span>${esc(m.mode)}</span>
+                  </div>
+                </div>
+              </div>
+              ${resultBadgeHtml(m)}
+            </div>
+            <div class="match-item-mid">
+              <span>${esc(kdaTxt)} · ${esc(durTxt)}</span>
+              <span>分析 ${m.stats.total_analyses} · 图 ${m.stats.archived_frames_count}</span>
+            </div>
+            <div class="match-item-mid" style="margin-top:3px;color:var(--text-muted)">
+              <span>${esc(formatShortDate(m.created_at))}</span>
+              <span>${esc(m.score || "")}</span>
+            </div>
+            ${preview}
+          </button>
+        `;
+      })
+      .join("");
+  }
+
+  // ---------------- Match Detail ----------------
+
+  async function loadMatchDetail(matchId, { preserveScroll = false } = {}) {
+    const pane = $("detail-pane");
+    const prevScroll = preserveScroll ? pane.scrollTop : 0;
+    try {
+      const detail = await api(`/api/matches/${encodeURIComponent(matchId)}`);
+      state.selectedMatchId = matchId;
+      state.selectedDetail = detail;
+      renderMatchList();
+      renderMatchDetail();
+      if (preserveScroll) {
+        pane.scrollTop = prevScroll;
+      } else {
+        pane.scrollTop = 0;
+      }
+    } catch (err) {
+      showToast(err.message, "err");
+    }
+  }
+
+  function renderMatchDetail() {
+    const d = state.selectedDetail;
+    const container = $("match-detail");
+    if (!d) {
+      container.innerHTML = "";
+      return;
+    }
+
+    const player = d.player || {};
+    const game = d.game || {};
+    const stats = d.stats || {};
+    const summary = d.final_summary || d.opening_lineup || null;
+    const me = summary && summary.me ? summary.me : null;
+    const obj = summary && summary.objectives ? summary.objectives : {};
+    const analyses = d.analyses || [];
+    const pickRecs = (d.draft && d.draft.pick_recommendations) || [];
+    const plan = d.pregame_plan && d.pregame_plan.role_identity ? d.pregame_plan : null;
+
+    const champ = player.champion || "待选英雄";
+    const pos = player.position_label || player.position || "未知分路";
+    const mode = game.mode || "DRAFT";
+    const sideTag = player.side ? `<span class="tag tag-neutral">${esc(player.side)}</span>` : "";
+
+    const myStatsMain = me
+      ? `Lv${me.level || 1} · ${me.kills || 0}/${me.deaths || 0}/${me.assists || 0}`
+      : "暂无战绩";
+    const myItems = me && me.major_items && me.major_items.length ? me.major_items.join("、") : "无成装记录";
+    const myStatsSub = me
+      ? `CS ${me.cs || 0} · 视野 ${me.ward_score || 0} · ${myItems}`
+      : "对局尚未进入或无实时数据";
+
+    const teamMain = summary && summary.score
+      ? `${summary.score}（差 ${formatGoldDiff(summary.item_gold_diff)}）`
+      : "暂无比分";
+    const teamSub = summary
+      ? `小龙 ${obj.ally_dragons || 0}:${obj.enemy_dragons || 0} · 推塔 ${obj.ally_turrets || 0}:${
+          obj.enemy_turrets || 0
+        } · 大龙 ${obj.ally_barons || 0}:${obj.enemy_barons || 0}`
+      : "进入对局后自动采集";
+
+    const aiMain = `共 ${stats.total_analyses || 0} 次 · 截图 ${stats.archived_frames_count || 0} 张`;
+    const aiSub = `弹窗 ${stats.notified_count || 0} · 手动 ${stats.manual_count || 0} · 失败 ${
+      stats.error_count || 0
+    } · 均耗 ${Number(stats.avg_latency_sec || 0).toFixed(2)}s`;
+
+    const tabs = [
+      { id: "overview", label: "复盘总览" },
+      { id: "timeline", label: `局中时间线 (${analyses.length})` },
+      { id: "pregame", label: `局前 BP 与战术` },
+      { id: "scoreboard", label: "双方战绩表" },
+      { id: "markdown", label: "Markdown 原文" },
+    ];
+
+    let tabBodyHtml = "";
+    if (state.activeTab === "overview") {
+      tabBodyHtml = `
+        ${plan ? `<section class="section-block"><div class="section-header"><h3 class="section-title">局前战术简报</h3></div>${renderPlanCardHtml(plan, champ)}</section>` : ""}
+        <section class="section-block">
+          <div class="section-header">
+            <h3 class="section-title">局中宏观分析时间线（共 ${analyses.length} 条）</h3>
+          </div>
+          ${renderTimelineBlockHtml(analyses, { showControls: true })}
+        </section>
+        ${summary ? `<section class="section-block"><div class="section-header"><h3 class="section-title">${d.final_summary ? "最终阵容与战绩" : "开局双方阵容"}</h3></div>${renderScoreboardHtml(summary, player.champion)}</section>` : ""}
+      `;
+    } else if (state.activeTab === "timeline") {
+      tabBodyHtml = `
+        <section class="section-block">
+          ${renderTimelineBlockHtml(analyses, { showControls: true })}
+        </section>
+      `;
+    } else if (state.activeTab === "pregame") {
+      tabBodyHtml = `
+        <section class="section-block">
+          <div class="section-header"><h3 class="section-title">局前战术简报</h3></div>
+          ${plan ? renderPlanCardHtml(plan, champ) : `<div class="muted">本局未生成局前战术简报。</div>`}
+        </section>
+        <section class="section-block">
+          <div class="section-header"><h3 class="section-title">BP 英雄推荐历史 (${pickRecs.length})</h3></div>
+          ${renderBpRecsHtml(pickRecs)}
+        </section>
+      `;
+    } else if (state.activeTab === "scoreboard") {
+      tabBodyHtml = summary
+        ? `<section class="section-block">${renderScoreboardHtml(summary, player.champion)}</section>`
+        : `<div class="muted">本局暂无双方战绩数据。</div>`;
+    } else if (state.activeTab === "markdown") {
+      tabBodyHtml = `
+        <div class="md-box">
+          <div class="md-box-head">
+            <span class="muted">report.md · UTF-8</span>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-xs btn-ghost" id="btn-copy-md" type="button">复制 Markdown</button>
+              <a class="btn btn-xs btn-gold" href="/api/matches/${encodeURIComponent(d.match_id)}/report.md">下载 report.md</a>
+            </div>
+          </div>
+          <pre class="md-pre">${esc(d.report_md || "")}</pre>
+        </div>
+      `;
+    }
+
+    container.innerHTML = `
+      <section class="detail-hero">
+        <div class="detail-hero-top">
+          <div>
+            <div class="detail-title-row">
+              <h1 class="detail-title">${esc(champ)}</h1>
+              <span class="tag tag-gold">${esc(pos)}</span>
+              <span class="tag tag-neutral">${esc(mode)}</span>
+              ${sideTag}
+              ${resultBadgeHtml(d)}
+            </div>
+            <div class="detail-meta-line">
+              <span>归档 <code>${esc(d.match_id)}</code></span>
+              <span>创建 ${esc(formatFullDate(d.created_at))}</span>
+              ${d.ended_at ? `<span>结束 ${esc(formatFullDate(d.ended_at))}</span>` : ""}
+              ${game.duration_text ? `<span>时长 <strong>${esc(game.duration_text)}</strong></span>` : ""}
+              ${d.model ? `<span>模型 <code>${esc(d.model)}</code></span>` : ""}
+            </div>
+          </div>
+          <div class="detail-actions">
+            <a class="btn btn-gold" href="/api/matches/${encodeURIComponent(d.match_id)}/report.md">导出 Markdown</a>
+            <button class="btn btn-ghost" id="btn-open-match-dir" type="button">打开文件夹</button>
+            <button class="btn btn-danger" id="btn-delete-match" type="button">删除记录</button>
+          </div>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-box">
+            <div class="metric-box-label">我的战绩</div>
+            <div class="metric-box-main">${esc(myStatsMain)}</div>
+            <div class="metric-box-sub">${esc(myStatsSub)}</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-box-label">团队比分与资源</div>
+            <div class="metric-box-main">${esc(teamMain)}</div>
+            <div class="metric-box-sub">${esc(teamSub)}</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-box-label">AI 分析统计</div>
+            <div class="metric-box-main">${esc(aiMain)}</div>
+            <div class="metric-box-sub">${esc(aiSub)}</div>
+          </div>
+        </div>
+      </section>
+
+      <nav class="tabs-bar" id="detail-tabs">
+        ${tabs
+          .map(
+            (t) =>
+              `<button class="tab-btn ${state.activeTab === t.id ? "active" : ""}" data-tab="${
+                t.id
+              }" type="button">${esc(t.label)}</button>`
+          )
+          .join("")}
+      </nav>
+
+      <div id="detail-tab-body">${tabBodyHtml}</div>
+    `;
+
+    bindDetailEvents();
+  }
+
+  function renderPlanCardHtml(plan, champ) {
+    const srcLabel = plan.source === "champ_select" ? "选人定阵生成" : "开局兜底生成";
+    const cells = [
+      { label: "技能核心用法", color: "#c084fc", text: plan.skill_tips },
+      { label: "前期 (0-14m)", color: "#38bdf8", text: plan.early_game },
+      { label: "中期 (14-25m)", color: "#34d399", text: plan.mid_game },
+      { label: "后期 (25m+)", color: "#fbbf24", text: plan.late_game },
+      { label: "团战打法", color: "#fb7185", text: plan.teamfight_plan },
+    ].filter((c) => c.text);
+
+    return `
+      <div class="plan-card">
+        <div class="plan-identity">
+          <span class="tag tag-draft" style="margin-right:8px">${esc(champ)} · ${esc(srcLabel)} · ${Number(
+            plan.duration_sec || 0
+          ).toFixed(1)}s</span>
+          身份定位：${esc(plan.role_identity)}
+        </div>
+        <div class="plan-grid">
+          ${cells
+            .map(
+              (c) => `
+            <div class="plan-cell">
+              <div class="plan-cell-label" style="color:${c.color}">${esc(c.label)}</div>
+              <div class="plan-cell-body">${esc(c.text)}</div>
+            </div>
+          `
+            )
+            .join("")}
+        </div>
+        ${
+          plan.compact_memory
+            ? `<div class="plan-memory"><strong>局中继承记忆：</strong>${esc(plan.compact_memory)}</div>`
+            : ""
+        }
+      </div>
+    `;
+  }
+
+  function renderBpRecsHtml(pickRecs) {
+    if (!pickRecs.length) {
+      return `<div class="muted">本局未记录选人阶段 BP 英雄推荐。</div>`;
+    }
+    return pickRecs
+      .map(
+        (rec, idx) => `
+        <div class="bp-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+            <span class="tag tag-warn">推荐 #${idx + 1}</span>
+            <span class="muted" style="font-size:12px">${esc(formatFullDate(rec.recorded_at))} · 耗时 ${Number(
+              rec.duration_sec || 0
+            ).toFixed(1)}s</span>
+          </div>
+          ${rec.draft_summary ? `<div class="bp-summary">阵容判断：${esc(rec.draft_summary)}</div>` : ""}
+          <div class="bp-rec-list">
+            ${(rec.recommendations || [])
+              .map(
+                (r, i) => `
+              <div class="bp-rec-item">
+                <div class="bp-rec-hero">${i + 1}. ${esc(r.champion)}</div>
+                <div class="bp-rec-reason">${esc(r.reason)}</div>
+              </div>
+            `
+              )
+              .join("")}
+          </div>
+        </div>
+      `
+      )
+      .join("");
+  }
+
+  function filterAnalyses(analyses) {
+    const q = state.timelineSearch.trim().toLowerCase();
+    let list = analyses.filter((item) => {
+      const dec = item.decision || {};
+      const hasErr = Boolean(dec.raw_error);
+      if (state.timelineFilter === "notified" && (hasErr || !dec.should_notify)) return false;
+      if (state.timelineFilter === "manual" && !item.is_manual) return false;
+      if (state.timelineFilter === "frames" && !item.screenshot_exists) return false;
+      if (state.timelineFilter === "silent" && (hasErr || dec.should_notify)) return false;
+      if (state.timelineFilter === "error" && !hasErr) return false;
+      if (!q) return true;
+      const hay = [
+        item.game_time,
+        item.trigger_reason,
+        dec.direction,
+        dec.reason,
+        dec.next_objective,
+        dec.raw_error,
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+    if (state.timelineDesc) {
+      list = [...list].reverse();
+    }
+    return list;
+  }
+
+  function renderTimelineBlockHtml(analyses, { showControls = true } = {}) {
+    const filtered = filterAnalyses(analyses);
+    const controls = showControls
+      ? `
+        <div class="timeline-toolbar">
+          <div class="filter-pills" id="tl-filters">
+            ${[
+              ["all", "全部"],
+              ["notified", "已弹窗"],
+              ["manual", "手动 F8"],
+              ["frames", "含截图"],
+              ["silent", "静默"],
+              ["error", "失败"],
+            ]
+              .map(
+                ([id, lbl]) =>
+                  `<button class="chip ${state.timelineFilter === id ? "active" : ""}" data-tl-filter="${id}" type="button">${lbl}</button>`
+              )
+              .join("")}
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <input type="search" id="tl-search" class="search-input" style="width:210px;padding-left:10px" placeholder="筛本局分析内容..." value="${esc(
+              state.timelineSearch
+            )}" />
+            <button class="btn btn-xs btn-ghost" id="btn-tl-order" type="button">
+              ${state.timelineDesc ? "↓ 最新在前" : "↑ 按时间正序"}
+            </button>
+          </div>
+        </div>
+      `
+      : "";
+
+    if (!filtered.length) {
+      return `${controls}<div class="muted" style="padding:18px 0">${
+        analyses.length ? "没有符合当前筛选条件的分析记录。" : "本局暂无局中宏观分析记录。"
+      }</div>`;
+    }
+
+    const cards = filtered
+      .map((item) => {
+        const dec = item.decision || {};
+        const snap = item.snapshot || {};
+        const urg = urgencyInfo(dec);
+        const hasErr = Boolean(dec.raw_error);
+        const hasShot = Boolean(item.screenshot_exists && item.screenshot_url);
+
+        const badges = [
+          `<span class="time-pill">#${item.index} · ${esc(item.game_time || "--:--")}</span>`,
+          `<span class="tag ${urg.badgeCls}">${urg.label}</span>`,
+          !hasErr
+            ? dec.should_notify
+              ? `<span class="tag tag-win">已弹窗</span>`
+              : `<span class="tag tag-neutral">静默未弹窗</span>`
+            : "",
+          item.is_manual ? `<span class="tag tag-gold">手动 F8</span>` : "",
+          item.is_opening ? `<span class="tag tag-draft">开局初始化</span>` : "",
+          dec.next_objective ? `<span class="tag tag-medium">目标: ${esc(dec.next_objective)}</span>` : "",
+        ].join("");
+
+        const directionHtml = hasErr
+          ? `<div class="analysis-direction" style="color:#fda4af">${esc(dec.raw_error)}</div>`
+          : dec.direction
+          ? `<div class="analysis-direction">${esc(dec.direction)}</div>`
+          : `<div class="analysis-direction silent">本轮局势平稳，未推送新方向</div>`;
+
+        const reasonHtml = !hasErr && dec.reason
+          ? `<div class="analysis-reason">依据：${esc(dec.reason)}</div>`
+          : "";
+
+        const metaParts = [
+          `触发：${item.trigger_reason || "-"}`,
+          `耗时：${Number(dec.duration_sec || 0).toFixed(2)}s`,
+        ];
+        if (snap.score) {
+          metaParts.push(`战况：${snap.score} (差 ${formatGoldDiff(snap.item_gold_diff)})`);
+        }
+
+        const thumbHtml = hasShot
+          ? `
+            <div class="analysis-thumb-box">
+              <button class="thumb-btn" type="button" data-open-shot="${item.index}" title="点击放大查看高清截图">
+                <img src="${esc(item.screenshot_url)}" alt="${esc(item.game_time)} 游戏画面" loading="lazy" />
+                <div class="thumb-overlay">点击放大 · 滚轮缩放</div>
+              </button>
+              <div class="muted" style="font-size:11px;font-family:var(--font-mono);text-align:right">${esc(
+                item.screenshot_filename
+              )}</div>
+            </div>
+          `
+          : "";
+
+        return `
+          <article class="analysis-card ${urg.cls} ${hasShot ? "" : "no-thumb"}">
+            <div>
+              <div class="analysis-head">${badges}</div>
+              ${directionHtml}
+              ${reasonHtml}
+              <div class="analysis-meta">
+                ${metaParts.map((p) => `<span>${esc(p)}</span>`).join("")}
+              </div>
+            </div>
+            ${thumbHtml}
+          </article>
+        `;
+      })
+      .join("");
+
+    return `${controls}<div class="timeline-list">${cards}</div>`;
+  }
+
+  function renderScoreboardHtml(summary, myChampion) {
+    const renderTeam = (title, cls, players) => {
+      if (!players || !players.length) return "";
+      const rows = players
+        .map((p) => {
+          const isMe = cls === "ally" && myChampion && p.champion === myChampion;
+          const items = (p.major_items || []).join("、") || "-";
+          const spells = (p.spells || []).join(" / ") || "-";
+          return `
+            <tr class="${isMe ? "is-me" : ""}">
+              <td>${esc(p.position_label || p.position || "?")}</td>
+              <td><strong>${esc(p.champion || "?")}</strong>${isMe ? ` <span class="tag tag-gold">我</span>` : ""}</td>
+              <td class="mono">${p.level || 1}</td>
+              <td class="mono">${p.kills || 0}/${p.deaths || 0}/${p.assists || 0}</td>
+              <td class="mono">${p.cs || 0}</td>
+              <td class="mono">${p.ward_score || 0}</td>
+              <td>${esc(items)}</td>
+              <td class="muted">${esc(spells)}</td>
+            </tr>
+          `;
+        })
+        .join("");
+
+      return `
+        <div class="team-panel">
+          <div class="team-panel-head ${cls}">
+            <span>${title}</span>
+          </div>
+          <div style="overflow-x:auto">
+            <table class="score-table">
+              <thead>
+                <tr>
+                  <th>位置</th>
+                  <th>英雄</th>
+                  <th>等级</th>
+                  <th>K/D/A</th>
+                  <th>CS</th>
+                  <th>视野</th>
+                  <th>核心成装</th>
+                  <th>召唤师技能</th>
+                </tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    };
+
+    return `
+      <div class="scoreboard-grid">
+        ${renderTeam("己方阵容", "ally", summary.allies)}
+        ${renderTeam("敌方阵容", "enemy", summary.enemies)}
+      </div>
+    `;
+  }
+
+  function bindDetailEvents() {
+    const tabsEl = $("detail-tabs");
+    if (tabsEl) {
+      tabsEl.querySelectorAll(".tab-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.activeTab = btn.dataset.tab;
+          renderMatchDetail();
+        });
+      });
+    }
+
+    const openDirBtn = $("btn-open-match-dir");
+    if (openDirBtn) {
+      openDirBtn.addEventListener("click", async () => {
+        try {
+          await api(`/api/matches/${encodeURIComponent(state.selectedMatchId)}/open-folder`, { method: "POST" });
+          showToast("已在资源管理器中打开该对局目录");
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
+    }
+
+    const delBtn = $("btn-delete-match");
+    if (delBtn) {
+      delBtn.addEventListener("click", () => {
+        state.pendingDeleteId = state.selectedMatchId;
+        $("confirm-title").textContent = `确认删除 ${state.selectedMatchId}？`;
+        $("confirm-modal").classList.remove("hidden");
+      });
+    }
+
+    const copyMdBtn = $("btn-copy-md");
+    if (copyMdBtn && state.selectedDetail) {
+      copyMdBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(state.selectedDetail.report_md || "");
+          showToast("已复制 Markdown 报告到剪贴板");
+        } catch {
+          showToast("复制失败，请手动选中复制", "err");
+        }
+      });
+    }
+
+    const tlFilters = $("tl-filters");
+    if (tlFilters) {
+      tlFilters.querySelectorAll("[data-tl-filter]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.timelineFilter = btn.dataset.tlFilter;
+          renderMatchDetail();
+        });
+      });
+    }
+
+    const tlSearch = $("tl-search");
+    if (tlSearch) {
+      tlSearch.addEventListener("input", (e) => {
+        state.timelineSearch = e.target.value;
+        const pos = e.target.selectionStart;
+        renderMatchDetail();
+        const fresh = $("tl-search");
+        if (fresh) {
+          fresh.focus();
+          fresh.setSelectionRange(pos, pos);
+        }
+      });
+    }
+
+    const orderBtn = $("btn-tl-order");
+    if (orderBtn) {
+      orderBtn.addEventListener("click", () => {
+        state.timelineDesc = !state.timelineDesc;
+        renderMatchDetail();
+      });
+    }
+
+    document.querySelectorAll("[data-open-shot]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.openShot);
+        openLightboxForAnalysisIndex(idx);
+      });
+    });
+  }
+
+  // ---------------- Interactive Screenshot Lightbox ----------------
+
+  function openLightboxForAnalysisIndex(analysisIndex) {
+    if (!state.selectedDetail) return;
+    const shots = (state.selectedDetail.analyses || []).filter(
+      (a) => a.screenshot_exists && a.screenshot_url
+    );
+    if (!shots.length) return;
+    const pos = Math.max(0, shots.findIndex((a) => Number(a.index) === Number(analysisIndex)));
+    state.lightbox.items = shots;
+    state.lightbox.index = pos;
+    state.lightbox.open = true;
+    resetLightboxTransform("fit");
+    renderLightbox();
+    $("lightbox").classList.remove("hidden");
+  }
+
+  function closeLightbox() {
+    state.lightbox.open = false;
+    $("lightbox").classList.add("hidden");
+  }
+
+  function resetLightboxTransform(mode = "fit") {
+    state.lightbox.mode = mode;
+    state.lightbox.scale = 1;
+    state.lightbox.tx = 0;
+    state.lightbox.ty = 0;
+    applyLightboxTransform();
+  }
+
+  function applyLightboxTransform() {
+    const img = $("lightbox-img");
+    const lb = state.lightbox;
+    if (lb.mode === "actual") {
+      img.style.maxWidth = "none";
+      img.style.maxHeight = "none";
+      img.style.transform = `translate(${lb.tx}px, ${lb.ty}px) scale(${lb.scale})`;
+      $("lb-zoom-val").textContent = `${Math.round(lb.scale * 100)}%`;
+    } else if (lb.mode === "fit" && Math.abs(lb.scale - 1) < 0.01 && lb.tx === 0 && lb.ty === 0) {
+      img.style.maxWidth = "96%";
+      img.style.maxHeight = "94%";
+      img.style.transform = "translate(0px, 0px) scale(1)";
+      $("lb-zoom-val").textContent = "适应";
+    } else {
+      img.style.maxWidth = "96%";
+      img.style.maxHeight = "94%";
+      img.style.transform = `translate(${lb.tx}px, ${lb.ty}px) scale(${lb.scale})`;
+      $("lb-zoom-val").textContent = `${Math.round(lb.scale * 100)}%`;
+    }
+  }
+
+  function zoomLightbox(delta) {
+    const lb = state.lightbox;
+    lb.scale = Math.min(4.5, Math.max(0.5, Number((lb.scale + delta).toFixed(2))));
+    if (lb.mode === "fit") lb.mode = "custom";
+    applyLightboxTransform();
+  }
+
+  function renderLightbox() {
+    const lb = state.lightbox;
+    const item = lb.items[lb.index];
+    if (!item) return;
+    const dec = item.decision || {};
+    $("lightbox-img").src = item.screenshot_url;
+    $("lightbox-title").textContent = `#${item.index} [${item.game_time || "--:--"}] ${item.screenshot_filename}`;
+    $("lb-counter").textContent = `${lb.index + 1} / ${lb.items.length}`;
+    $("lb-open-raw").href = item.screenshot_url;
+    $("lb-prev").disabled = lb.index <= 0;
+    $("lb-next").disabled = lb.index >= lb.items.length - 1;
+
+    $("lightbox-caption").innerHTML = `
+      <div>
+        <div class="lb-cap-main">[${esc(item.game_time || "--:--")}] ${esc(
+          dec.direction || dec.raw_error || "无新方向提示"
+        )}</div>
+        <div class="lb-cap-sub">${esc(dec.reason || item.trigger_reason || "")}</div>
+      </div>
+      <div class="muted" style="font-size:12px">滚轮缩放 · 拖拽平移 · ←/→ 切换截图 · Esc 关闭</div>
+    `;
+    applyLightboxTransform();
+  }
+
+  function stepLightbox(dir) {
+    const lb = state.lightbox;
+    const next = lb.index + dir;
+    if (next < 0 || next >= lb.items.length) return;
+    lb.index = next;
+    resetLightboxTransform("fit");
+    renderLightbox();
+  }
+
+  // ---------------- Global Event Wiring ----------------
+
+  async function toggleCoach() {
+    const btn = $("btn-coach-toggle");
+    btn.disabled = true;
+    try {
+      if (state.coachRunning) {
+        await api("/api/coach/stop", { method: "POST" });
+        showToast("实时教练已安全停止");
+      } else {
+        await api("/api/coach/start", { method: "POST" });
+        showToast("实时教练已启动，开始监听选人阶段与对局");
+      }
+      await refreshStatus();
+      await refreshMatches({ keepSelection: true, reloadDetail: true });
+    } catch (err) {
+      showToast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function initEvents() {
+    $("btn-coach-toggle").addEventListener("click", toggleCoach);
+    $("btn-empty-start").addEventListener("click", toggleCoach);
+
+    $("btn-manual-analyze").addEventListener("click", async () => {
+      try {
+        await api("/api/coach/analyze", { method: "POST" });
+        showToast("已触发立即分析 (等同 F8)");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("btn-toggle-overlay").addEventListener("click", async () => {
+      try {
+        await api("/api/coach/toggle-panel", { method: "POST" });
+        showToast("已切换游戏内战报浮窗 (等同 F7)");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("btn-logs-toggle").addEventListener("click", () => {
+      state.logsOpen = !state.logsOpen;
+      $("log-drawer").classList.toggle("hidden", !state.logsOpen);
+    });
+    $("btn-logs-close").addEventListener("click", () => {
+      state.logsOpen = false;
+      $("log-drawer").classList.add("hidden");
+    });
+
+    $("btn-open-root").addEventListener("click", async () => {
+      try {
+        await api("/api/matches/open-root", { method: "POST" });
+        showToast("已打开历史归档根目录");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("btn-refresh").addEventListener("click", async () => {
+      await refreshStatus();
+      await refreshMatches({ keepSelection: true, reloadDetail: true });
+      showToast("已刷新历史分析列表");
+    });
+
+    $("btn-create-demo").addEventListener("click", async () => {
+      const btn = $("btn-create-demo");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/matches/demo", { method: "POST" });
+        showToast("已生成一条演示对局归档，可随时删除");
+        state.selectedMatchId = res.match_id;
+        await refreshMatches({ keepSelection: true, reloadDetail: true });
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("match-search").addEventListener("input", (e) => {
+      state.listSearch = e.target.value;
+      renderMatchList();
+    });
+
+    $("match-filters").querySelectorAll(".chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        state.listFilter = chip.dataset.filter;
+        $("match-filters").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === chip));
+        renderMatchList();
+      });
+    });
+
+    $("match-list").addEventListener("click", (e) => {
+      const btn = e.target.closest(".match-item");
+      if (!btn) return;
+      const id = btn.dataset.matchId;
+      if (id && id !== state.selectedMatchId) {
+        loadMatchDetail(id);
+      }
+    });
+
+    // Delete confirmation modal
+    $("confirm-cancel").addEventListener("click", () => {
+      state.pendingDeleteId = null;
+      $("confirm-modal").classList.add("hidden");
+    });
+    $("confirm-ok").addEventListener("click", async () => {
+      const id = state.pendingDeleteId;
+      state.pendingDeleteId = null;
+      $("confirm-modal").classList.add("hidden");
+      if (!id) return;
+      try {
+        await api(`/api/matches/${encodeURIComponent(id)}`, { method: "DELETE" });
+        showToast("已删除该对局记录");
+        await refreshMatches({ keepSelection: false, reloadDetail: true });
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // Lightbox events
+    $("lb-close").addEventListener("click", closeLightbox);
+    $("lb-prev").addEventListener("click", () => stepLightbox(-1));
+    $("lb-next").addEventListener("click", () => stepLightbox(1));
+    $("lb-zoom-in").addEventListener("click", () => zoomLightbox(0.35));
+    $("lb-zoom-out").addEventListener("click", () => zoomLightbox(-0.35));
+    $("lb-fit").addEventListener("click", () => resetLightboxTransform("fit"));
+    $("lb-actual").addEventListener("click", () => resetLightboxTransform("actual"));
+
+    const stage = $("lightbox-stage");
+    stage.addEventListener(
+      "wheel",
+      (e) => {
+        if (!state.lightbox.open) return;
+        e.preventDefault();
+        zoomLightbox(e.deltaY < 0 ? 0.25 : -0.25);
+      },
+      { passive: false }
+    );
+
+    stage.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      state.lightbox.dragging = true;
+      state.lightbox.dragStartX = e.clientX - state.lightbox.tx;
+      state.lightbox.dragStartY = e.clientY - state.lightbox.ty;
+      stage.classList.add("dragging");
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!state.lightbox.dragging) return;
+      state.lightbox.tx = e.clientX - state.lightbox.dragStartX;
+      state.lightbox.ty = e.clientY - state.lightbox.dragStartY;
+      if (state.lightbox.mode === "fit") state.lightbox.mode = "custom";
+      applyLightboxTransform();
+    });
+    window.addEventListener("mouseup", () => {
+      if (!state.lightbox.dragging) return;
+      state.lightbox.dragging = false;
+      stage.classList.remove("dragging");
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (!state.lightbox.open) return;
+      if (e.key === "Escape") closeLightbox();
+      else if (e.key === "ArrowLeft") stepLightbox(-1);
+      else if (e.key === "ArrowRight") stepLightbox(1);
+      else if (e.key === "+" || e.key === "=") zoomLightbox(0.3);
+      else if (e.key === "-") zoomLightbox(-0.3);
+    });
+  }
+
+  async function boot() {
+    initEvents();
+    await refreshStatus();
+    await refreshMatches({ keepSelection: false, reloadDetail: true });
+
+    // Background polling: keep live status and ongoing matches fresh
+    setInterval(async () => {
+      if (document.hidden) return;
+      const prevActive = state.activeMatchId;
+      await refreshStatus();
+      if (state.coachRunning || state.activeMatchId || prevActive) {
+        const shouldReloadDetail =
+          Boolean(state.selectedMatchId) &&
+          (state.selectedMatchId === state.activeMatchId ||
+            (state.selectedDetail && ["pregame", "in_game"].includes(state.selectedDetail.status)));
+        await refreshMatches({ keepSelection: true, reloadDetail: false });
+        if (shouldReloadDetail && !state.lightbox.open) {
+          await loadMatchDetail(state.selectedMatchId, { preserveScroll: true });
+        }
+      }
+    }, 3000);
+  }
+
+  boot();
+})();

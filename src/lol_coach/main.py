@@ -121,6 +121,12 @@ class LiveCoachRunner:
         t.start()
         return t
 
+    def trigger_manual(self) -> None:
+        self._manual_event.set()
+
+    def toggle_history_panel(self) -> None:
+        self._overlay.toggle_history_panel()
+
     def stop(self) -> None:
         self._stop_event.set()
         if self._hotkey_listener is not None:
@@ -635,7 +641,7 @@ def _sample_mock_raw_game_data() -> dict[str, Any]:
     }
 
 
-def _cmd_run(cfg: AppConfig) -> int:
+def _cmd_run(cfg: AppConfig, watch_stdin: bool = False) -> int:
     overlay = ClickThroughOverlay(cfg.overlay, plan_hotkey=cfg.trigger.plan_hotkey)
     runner = LiveCoachRunner(cfg, overlay)
 
@@ -644,6 +650,30 @@ def _cmd_run(cfg: AppConfig) -> int:
         runner.stop()
 
     signal.signal(signal.SIGINT, _handle_sigint)
+
+    if watch_stdin:
+        def _watch_stdin_commands() -> None:
+            try:
+                for raw in sys.stdin:
+                    cmd = raw.strip().lower()
+                    if cmd == "stop":
+                        logger.info("Received stop command from Web UI.")
+                        runner.stop()
+                        return
+                    if cmd == "analyze":
+                        logger.info("Received manual analyze command from Web UI.")
+                        runner.trigger_manual()
+                    elif cmd == "toggle_panel":
+                        logger.info("Received toggle panel command from Web UI.")
+                        runner.toggle_history_panel()
+            except Exception as exc:
+                logger.debug("stdin watcher ended: %s", exc)
+            finally:
+                # Parent closed stdin -> shut down cleanly so no orphan coach stays alive
+                runner.stop()
+
+        threading.Thread(target=_watch_stdin_commands, daemon=True, name="stdin-cmd-watcher").start()
+
     runner.start_background()
     try:
         overlay.run_mainloop()
@@ -880,7 +910,19 @@ def cli(argv: list[str] | None = None) -> int:
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
 
     sub = parser.add_subparsers(dest="command")
-    sub.add_parser("run", help="Run live coach (pre-game BP/plan + in-game macro bar)")
+    p_run = sub.add_parser("run", help="Run live coach (pre-game BP/plan + in-game macro bar)")
+    p_run.add_argument("--watch-stdin", action="store_true", help=argparse.SUPPRESS)
+
+    p_ui = sub.add_parser("ui", help="Launch local Web UI dashboard for match history & live coach control")
+    p_ui.add_argument("--host", type=str, default=None, help="Bind host (default from settings.toml)")
+    p_ui.add_argument("--port", type=int, default=None, help="Bind port (default from settings.toml)")
+    p_ui.add_argument("--no-browser", action="store_true", help="Do not auto-open the browser")
+    p_ui.add_argument(
+        "--start-coach",
+        action="store_true",
+        help="Automatically start the live coach alongside the Web UI",
+    )
+
     sub.add_parser("calibrate", help="Capture a full-screen preview to verify monitor selection")
 
     p_prev = sub.add_parser("preview-overlay", help="Preview pre-game cards & in-game overlay bar")
@@ -906,7 +948,17 @@ def cli(argv: list[str] | None = None) -> int:
 
     cmd = args.command or "run"
     if cmd == "run":
-        return _cmd_run(cfg)
+        return _cmd_run(cfg, watch_stdin=bool(getattr(args, "watch_stdin", False)))
+    if cmd == "ui":
+        from lol_coach.web_ui import run_web_ui
+
+        return run_web_ui(
+            cfg,
+            host=args.host,
+            port=args.port,
+            open_browser=False if args.no_browser else None,
+            auto_start_coach=bool(args.start_coach),
+        )
     if cmd == "calibrate":
         return _cmd_calibrate(cfg)
     if cmd == "preview-overlay":
@@ -921,6 +973,11 @@ def cli(argv: list[str] | None = None) -> int:
             show_overlay=not args.no_overlay,
         )
     return 1
+
+
+def cli_ui(argv: list[str] | None = None) -> int:
+    extra = list(argv) if argv is not None else sys.argv[1:]
+    return cli(["ui", *extra])
 
 
 if __name__ == "__main__":

@@ -101,3 +101,9 @@ enabled = true
 matches_dir = "runtime/matches"
 # Copy every analysis screenshot into the match's own frames/ folder so it won't be overwritten
 archive_frames = true
+
+[ui]
+# Local Web dashboard for browsing match history & controlling the live coach
+host = "127.0.0.1"
+port = 8765
+auto_open_browser = true
