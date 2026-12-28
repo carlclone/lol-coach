@@ -12,7 +12,7 @@
     listSearch: "",
     timelineFilter: "all", // all | notified | manual | frames | silent | error
     timelineSearch: "",
-    timelineDesc: false,
+    timelineDesc: true,
     coachRunning: false,
     activeMatchId: "",
     logsOpen: false,
@@ -566,11 +566,13 @@
       return `<div class="muted">本局未记录选人阶段 BP 英雄推荐。</div>`;
     }
     return pickRecs
+      .map((rec, idx) => ({ rec, num: idx + 1 }))
+      .reverse()
       .map(
-        (rec, idx) => `
+        ({ rec, num }) => `
         <div class="bp-card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
-            <span class="tag tag-warn">推荐 #${idx + 1}</span>
+            <span class="tag tag-warn">推荐 #${num}</span>
             <span class="muted" style="font-size:12px">${esc(formatFullDate(rec.recorded_at))} · 耗时 ${Number(
               rec.duration_sec || 0
             ).toFixed(1)}s</span>
