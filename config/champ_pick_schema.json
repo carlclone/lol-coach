@@ -13,6 +13,20 @@
       "type": "string",
       "description": "Brief Chinese scouting note on visible teammates' high-mastery mains, autofill alerts, or first-time picks; empty string if no notable signal, <= 48 chars."
     },
+    "win_probability": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Estimated ally win probability percentage (0-100) based on current draft matchup, composition balance, and visible teammate winrates/mastery/autofill."
+    },
+    "winrate_assessment": {
+      "type": "string",
+      "description": "Concise Chinese summary of current winrate/odds situation combining comp strengths/weaknesses and visible player winrates/autofill/mastery, <= 44 chars."
+    },
+    "dodge_advice": {
+      "type": "string",
+      "description": "Concise Chinese dodge recommendation using balanced threshold (<40%: 强烈建议秒退; 40-44%: 可考虑秒退; >=45%: 建议正常对局) with brief reason, <= 40 chars."
+    },
     "recommendations": {
       "type": "array",
       "minItems": 2,
@@ -52,5 +66,14 @@
       }
     }
   },
-  "required": ["draft_summary", "swap_suggestion", "teammate_notes", "recommendations", "unfamiliar_recommendations"]
+  "required": [
+    "draft_summary",
+    "swap_suggestion",
+    "teammate_notes",
+    "win_probability",
+    "winrate_assessment",
+    "dodge_advice",
+    "recommendations",
+    "unfamiliar_recommendations"
+  ]
 }

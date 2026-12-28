@@ -122,6 +122,9 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
         "draft_summary": "缺稳定AP先手与游走节奏",
         "swap_suggestion": "建议与打野换位：双排打野主玩中单且被补位，你次玩打野",
         "teammate_notes": "打野佛耶戈低熟练且补位；辅助匿名但被标记补位",
+        "win_probability": 43,
+        "winrate_assessment": "打野低熟练补位且己方缺AP，若不换位前期偏劣",
+        "dodge_advice": "可考虑秒退：双排打野补位且敌方中野前期强势",
         "recommendations": [
             {"champion": "阿狸", "reason": "配佛耶戈泰坦抓单极强"},
             {"champion": "岩雀", "reason": "限制盲僧鳄鱼突进"},
@@ -149,6 +152,9 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
         assert advice.unfamiliar_recommendations[0].champion == "加里奥"
         assert "与打野换位" in advice.swap_suggestion
         assert "补位" in advice.teammate_notes
+        assert advice.win_probability == 43
+        assert "补位" in advice.winrate_assessment
+        assert "可考虑秒退" in advice.dodge_advice
         assert "你是英雄联盟高分段 BP 教练" in m_send.call_args_list[0].args[0]
 
         # Second turn reuses warm session with compact delta prompt
@@ -162,6 +168,9 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
 
     fake_plan_json = {
         "role_identity": "中期节奏发动机与侧翼抓单核心",
+        "win_probability": 52,
+        "winrate_assessment": "我方开团抓单链路完整，团战容错高于敌方双C",
+        "dodge_advice": "建议正常对局：中辅联动抓单优势明显",
         "skill_tips": "W加速拉扯接R贴脸保E命中，始终留一段R防盲僧踢回",
         "early_game": "抢中线权帮打野控巢虫与首条小龙",
         "mid_game": "转边线推线靠中控二三条小龙视野",
@@ -172,6 +181,9 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
     with patch("lol_coach.agy_bridge._run_oneshot_json", return_value=(fake_plan_json, 2.0, "")):
         plan = advisor.generate_plan_from_draft(_sample_mock_champ_select(finalized=True))
     assert plan.role_identity == "中期节奏发动机与侧翼抓单核心"
+    assert plan.win_probability == 52
+    assert "开团抓单" in plan.winrate_assessment
+    assert "建议正常对局" in plan.dodge_advice
     assert "留一段R" in plan.skill_tips
     assert "金克丝" in plan.teamfight_plan
 
@@ -377,6 +389,9 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
         draft_summary="缺稳定AP先手与游走节奏",
         swap_suggestion="建议与打野换位：双排打野主玩中单且本局补位",
         teammate_notes="打野佛耶戈低熟练且补位；辅助匿名但标记补位",
+        win_probability=44,
+        winrate_assessment="打野补位低熟练，若不换位前期偏劣",
+        dodge_advice="可考虑秒退：双排补位未换位置风险高",
         recommendations=[
             ChampRecommendation("阿狸", "配佛耶戈泰坦抓单强"),
             ChampRecommendation("岩雀", "限制盲僧突进"),
@@ -397,6 +412,9 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
     draft_final = _sample_mock_champ_select(finalized=True)
     plan = PreGamePlan(
         role_identity="中期节奏发动机与侧翼抓单核心",
+        win_probability=52,
+        winrate_assessment="开团抓单点多，中期节奏主动权高于敌方",
+        dodge_advice="建议正常对局：抓单容错高",
         skill_tips="W加速走位拉扯，留一段R防盲僧踢回",
         early_game="抢中线权帮打野控巢虫",
         mid_game="推边线靠中控小龙视野",
@@ -505,6 +523,8 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
     assert "# 对局分析记录：Ahri（中单 · CLASSIC）" in md
     assert "胜利 (Win)" in md
     assert "## 局前 BP 英雄推荐" in md
+    assert "胜算评估" in md
+    assert "秒退建议" in md
     assert "换位建议" in md
     assert "双方熟练度与位置画像" in md
     assert "## 局前战术简报" in md
@@ -1054,5 +1074,36 @@ def test_live_coach_runner_proactive_pregame_triggers_and_coalescing(tmp_path: P
         runner._handle_pregame(manual_now=False)
         assert len(dispatched) == 4
         assert dispatched[-1] == ("utility", True)
+
+
+def test_pregame_winrate_and_dodge_schemas_and_profile_summary() -> None:
+    from lol_coach.agy_bridge import _parse_win_probability
+
+    assert _parse_win_probability(43) == 43
+    assert _parse_win_probability("47.6") == 48
+    assert _parse_win_probability(120) == 100
+    assert _parse_win_probability(-5) == 0
+    assert _parse_win_probability(True) is None
+    assert _parse_win_probability("invalid") is None
+
+    profile = PlayerProfile(
+        puuid="test-puuid",
+        recent_positions=[PositionStat("middle", games=10, wins=6)],
+        recent_games=15,
+        recent_wins=9,
+    )
+    summary = profile.to_compact_summary(assigned_pos="middle")
+    assert "近15场胜率:60%" in summary
+    assert "近期主玩:中单(10场60%)" in summary
+
+    cfg = load_config()
+    pick_schema = json.loads(cfg.agy.champ_pick_schema_path.read_text(encoding="utf-8"))
+    plan_schema = json.loads(cfg.agy.pregame_plan_schema_path.read_text(encoding="utf-8"))
+    for key in ("win_probability", "winrate_assessment", "dodge_advice"):
+        assert key in pick_schema["properties"]
+        assert key in pick_schema["required"]
+        assert key in plan_schema["properties"]
+        assert key in plan_schema["required"]
+
 
 

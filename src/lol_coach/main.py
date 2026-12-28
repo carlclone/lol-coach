@@ -71,6 +71,11 @@ def _log_champ_picks(advice: ChampPickAdvice) -> None:
     rec_text = " | ".join(f"{r.champion}({r.reason})" for r in advice.recommendations)
     unfam_text = " | ".join(f"{r.champion}({r.reason})" for r in advice.unfamiliar_recommendations)
     extra_parts: list[str] = []
+    if advice.win_probability is not None or advice.winrate_assessment:
+        prob_str = f"{advice.win_probability}% " if advice.win_probability is not None else ""
+        extra_parts.append(f"胜算:{prob_str}{advice.winrate_assessment}".strip())
+    if advice.dodge_advice:
+        extra_parts.append(f"秒退:{advice.dodge_advice}")
     if advice.swap_suggestion:
         extra_parts.append(f"换位:{advice.swap_suggestion}")
     if advice.teammate_notes:
@@ -88,8 +93,14 @@ def _log_champ_picks(advice: ChampPickAdvice) -> None:
 
 
 def _log_pregame_plan(plan: PreGamePlan, champion: str) -> None:
+    wr_line = ""
+    if plan.win_probability is not None or plan.winrate_assessment:
+        prob_str = f"{plan.win_probability}% · " if plan.win_probability is not None else ""
+        wr_line = f"  胜算评估: {prob_str}{plan.winrate_assessment}\n"
+    dodge_line = f"  秒退建议: {plan.dodge_advice}\n" if plan.dodge_advice else ""
     logger.info(
         "[局前战术简报 %s %.1fs]\n"
+        "%s%s"
         "  身份定位: %s\n"
         "  技能核心: %s\n"
         "  前期(0-14m): %s\n"
@@ -98,6 +109,8 @@ def _log_pregame_plan(plan: PreGamePlan, champion: str) -> None:
         "  团战打法: %s",
         champion or "?",
         plan.duration_sec,
+        wr_line,
+        dodge_line,
         plan.role_identity,
         plan.skill_tips,
         plan.early_game,
@@ -267,7 +280,12 @@ class LiveCoachRunner:
                     else:
                         _log_champ_picks(advice)
                         self._archive.record_champ_pick(cur_draft, advice)
-                        if advice.recommendations or advice.unfamiliar_recommendations:
+                        if (
+                            advice.recommendations
+                            or advice.unfamiliar_recommendations
+                            or advice.winrate_assessment
+                            or advice.dodge_advice
+                        ):
                             self._overlay.show_champ_picks(advice)
 
                 with self._pick_lock:
@@ -920,6 +938,9 @@ def _cmd_preview_overlay(cfg: AppConfig, seconds: float) -> int:
                 draft_summary="我方已有剑魔+佛耶戈+泰坦，缺稳定AP先手与游走节奏",
                 swap_suggestion="可与打野换位：打野双排队友主玩中单且被补位，你次玩打野胜率60%",
                 teammate_notes="打野(佛耶戈低熟练/补位)，辅助匿名但被官方标记补位",
+                win_probability=48,
+                winrate_assessment="选对AP中单可拉回均势，打野补位是主要风险",
+                dodge_advice="建议正常对局：若成功换位或补足AP控制则有胜算",
                 recommendations=[
                     ChampRecommendation("阿狸", "配泰坦/佛耶戈秒人极强，打发条有推线游走权"),
                     ChampRecommendation("辛德拉", "补足高爆发AP，中后期稳定先手压制金克丝"),
@@ -934,6 +955,9 @@ def _cmd_preview_overlay(cfg: AppConfig, seconds: float) -> int:
         overlay.show_pregame_plan(
             PreGamePlan(
                 role_identity="中期节奏发动机与二次抓单手（配合泰坦/佛耶戈控图）",
+                win_probability=52,
+                winrate_assessment="中野联动抓单强，团战容错高于敌方无位移双C",
+                dodge_advice="建议正常对局：中辅联动抓单优势明显",
                 skill_tips="W加速走位骗发条Q，E闪/R接近贴脸保命中；始终留一段R防盲僧踢回与鳄鱼闪W",
                 early_game="抢2级线权压发条，6级后优先帮佛耶戈控第一波巢虫与河道蟹",
                 mid_game="下路换线后转边线单带，利用大招机动性先推线再靠中控二三条小龙",
@@ -1006,6 +1030,9 @@ def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: b
                 draft_summary="我方缺稳定AP输出与先手跟进，敌方中野前期偏强势",
                 swap_suggestion="建议考虑与打野换位：双排打野主玩中单且本局补位，你次玩打野",
                 teammate_notes="打野佛耶戈低熟练(1.8万)且补位；辅助匿名但有官方补位标记",
+                win_probability=44,
+                winrate_assessment="打野补位低熟练且己方缺AP，若不换位前期偏劣",
+                dodge_advice="可考虑秒退：双排补位若未换位置且敌方中野强势",
                 recommendations=[
                     ChampRecommendation("阿狸", "配泰坦佛耶戈抓单强，6级防盲僧抓人很稳"),
                     ChampRecommendation("辛德拉", "高爆发AP补足伤害，中后期压制敌方后排"),
@@ -1014,6 +1041,11 @@ def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: b
             )
         print(f"=== 局前 BP 推荐（{pick_advice.duration_sec:.1f}s）===")
         print(f"阵容缺口：{pick_advice.draft_summary}")
+        if pick_advice.win_probability is not None or pick_advice.winrate_assessment:
+            prob_str = f"{pick_advice.win_probability}% · " if pick_advice.win_probability is not None else ""
+            print(f"胜算评估：{prob_str}{pick_advice.winrate_assessment}")
+        if pick_advice.dodge_advice:
+            print(f"秒退建议：{pick_advice.dodge_advice}")
         if pick_advice.swap_suggestion:
             print(f"换位建议：{pick_advice.swap_suggestion}")
         if pick_advice.teammate_notes:
@@ -1035,6 +1067,9 @@ def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: b
         else:
             plan = PreGamePlan(
                 role_identity="中期节奏发动机与侧翼抓单核心（配合佛耶戈+泰坦联动）",
+                win_probability=51,
+                winrate_assessment="我方前排控制足，阿狸+泰坦抓单容错高于敌方双C",
+                dodge_advice="建议正常对局：阵容均衡且己方开团抓单链路清晰",
                 skill_tips="W加速拉扯打AQ换血，R贴脸起手提E命中率；团战至少捏一段R防盲僧踢回",
                 early_game="抢中路线权压发条，6级后游走上下帮打野控巢虫与第一条小龙",
                 mid_game="换线后推边线转中路先手抓单，帮辅助抢二三条小龙河道视野",
@@ -1043,6 +1078,11 @@ def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: b
                 compact_memory="阿狸中期节奏抓单核，抢线控资源，团战等前排吃控后侧翼秒双C。",
             )
         print(f"\n=== 局前战术简报（{draft_final.my_champion} · {plan.duration_sec:.1f}s）===")
+        if plan.win_probability is not None or plan.winrate_assessment:
+            prob_str = f"{plan.win_probability}% · " if plan.win_probability is not None else ""
+            print(f"胜算评估：{prob_str}{plan.winrate_assessment}")
+        if plan.dodge_advice:
+            print(f"秒退建议：{plan.dodge_advice}")
         print(f"身份定位：{plan.role_identity}")
         if plan.skill_tips:
             print(f"技能核心：{plan.skill_tips}")

@@ -504,7 +504,27 @@
 
   function renderPlanCardHtml(plan, champ) {
     const srcLabel = plan.source === "champ_select" ? "选人定阵生成" : "开局兜底生成";
+    const wrText =
+      plan.win_probability != null || plan.winrate_assessment
+        ? `${plan.win_probability != null ? `预估 ${plan.win_probability}% · ` : ""}${plan.winrate_assessment || ""}`
+        : "";
+    const wrColor =
+      plan.win_probability != null && plan.win_probability < 40
+        ? "#fb7185"
+        : plan.win_probability != null && plan.win_probability < 45
+          ? "#fbbf24"
+          : plan.win_probability != null && plan.win_probability >= 53
+            ? "#34d399"
+            : "#38bdf8";
+    const dodgeColor =
+      (plan.dodge_advice || "").includes("强烈建议秒退") || (plan.win_probability != null && plan.win_probability < 40)
+        ? "#fb7185"
+        : (plan.dodge_advice || "").includes("可考虑秒退") || (plan.win_probability != null && plan.win_probability < 45)
+          ? "#fbbf24"
+          : "#34d399";
     const cells = [
+      { label: "胜算与胜率", color: wrColor, text: wrText },
+      { label: "秒退建议", color: dodgeColor, text: plan.dodge_advice },
       { label: "技能核心用法", color: "#c084fc", text: plan.skill_tips },
       { label: "前期 (0-14m)", color: "#38bdf8", text: plan.early_game },
       { label: "中期 (14-25m)", color: "#34d399", text: plan.mid_game },
@@ -556,6 +576,30 @@
             ).toFixed(1)}s</span>
           </div>
           ${rec.draft_summary ? `<div class="bp-summary">阵容判断：${esc(rec.draft_summary)}</div>` : ""}
+          ${
+            rec.win_probability != null || rec.winrate_assessment
+              ? `<div class="bp-summary" style="color:${
+                  rec.win_probability != null && rec.win_probability < 40
+                    ? "#fb7185"
+                    : rec.win_probability != null && rec.win_probability < 45
+                      ? "#fbbf24"
+                      : "#38bdf8"
+                }">胜算评估：${rec.win_probability != null ? `预估 ${esc(rec.win_probability)}% · ` : ""}${esc(
+                  rec.winrate_assessment || ""
+                )}</div>`
+              : ""
+          }
+          ${
+            rec.dodge_advice
+              ? `<div class="bp-summary" style="color:${
+                  rec.dodge_advice.includes("强烈建议秒退") || (rec.win_probability != null && rec.win_probability < 40)
+                    ? "#fb7185"
+                    : rec.dodge_advice.includes("可考虑秒退") || (rec.win_probability != null && rec.win_probability < 45)
+                      ? "#fbbf24"
+                      : "#34d399"
+                }">秒退建议：${esc(rec.dodge_advice)}</div>`
+              : ""
+          }
           ${rec.swap_suggestion ? `<div class="bp-summary" style="color:#34d399">换位建议：${esc(rec.swap_suggestion)}</div>` : ""}
           ${rec.teammate_notes ? `<div class="bp-summary" style="color:#c084fc">队友画像：${esc(rec.teammate_notes)}</div>` : ""}
           <div class="bp-rec-list">

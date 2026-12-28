@@ -44,6 +44,9 @@ class ChampPickAdvice:
     unfamiliar_recommendations: list[ChampRecommendation] = field(default_factory=list)
     swap_suggestion: str = ""
     teammate_notes: str = ""
+    win_probability: int | None = None
+    winrate_assessment: str = ""
+    dodge_advice: str = ""
     duration_sec: float = 0.0
     raw_error: str = ""
 
@@ -57,6 +60,9 @@ class PreGamePlan:
     teamfight_plan: str
     compact_memory: str
     skill_tips: str = ""
+    win_probability: int | None = None
+    winrate_assessment: str = ""
+    dodge_advice: str = ""
     duration_sec: float = 0.0
     raw_error: str = ""
 
@@ -331,24 +337,30 @@ class AgyPreGameAdvisor:
         draft_json = json.dumps(draft.to_compact_dict(), ensure_ascii=False)
         if not is_first_turn:
             return (
-                "【最新BP更新】请结合最新已选/预选/禁用/分路变化，立刻更新换位建议、队友画像提醒，"
+                "【最新BP更新】请结合最新已选/预选/禁用/分路与队友画像变化，立刻更新换位建议、队友画像提醒、"
+                "实时胜算评估（win_probability 0-100 整数、winrate_assessment 简短胜率情况）、"
+                "秒退建议（dodge_advice：均衡标准，<40%强烈建议秒退，40-44%可考虑秒退，>=45%建议正常对局），"
                 "以及两组推荐：recommendations（2~3个熟练池英雄）和 unfamiliar_recommendations（3个不在 preferred_pool/mastery_pool 内但最切合当前阵容的英雄）。"
                 "严禁推荐已被禁用或已被选走的英雄，两组英雄不要重复，保持简短中文。\n"
                 f"【当前选人JSON】{draft_json}"
             )
         return (
             "你是英雄联盟高分段 BP 教练。请根据当前选人阶段双方已选/预选/禁用英雄、玩家分路与常用英雄池，"
-            "以及可见队友的熟练度/近期分路/补位标记（ally_profiles），给出换位建议、队友画像提醒，并分别推荐两组英雄：\n"
+            "以及可见队友的熟练度/近期分路胜率/补位标记（ally_profiles），给出换位建议、队友画像提醒、"
+            "实时胜算与胜率情况、是否建议秒退，并分别推荐两组英雄：\n"
             "要求：\n"
             "1. swap_suggestion（换位置分析）：结合 my_position、my_position_fit、my_is_autofilled、my_preferred_positions "
             "以及 ally_profiles 中可见队友的主玩位置与官方补位标记，判断是否存在双赢换位或补位救火机会"
             "（例如你分到副/补位且队友主玩该位置，或某队友被标记补位而你会他的位置）。若无需换位或路人匿名无法判断，简短写明“无需换位”或“仅可见己方/双排，暂无需换位”。\n"
             "2. teammate_notes（队友画像）：提炼高熟练度绝活队友、补位预警、预选低熟练/练英雄提示；若均为匿名且无补位标记，可留空字符串。\n"
             "3. 严禁对标记为“匿名路人”的队友编造战绩或熟练度，只能依据 JSON 中真实存在的字段判断。\n"
-            "4. recommendations（熟练池优选，2~3 个）：优先从玩家的 preferred_pool / mastery_pool 中挑选契合当前分路与阵容的英雄；若池子为空或全被针对/禁用，再推荐版本万金油。\n"
-            "5. unfamiliar_recommendations（非熟练阵容契合，固定 3 个）：必须从 preferred_pool 和 mastery_pool **之外**挑选 3 个最切合当前分路与双方阵容（补足伤害类型 AP/AD、开团/前排/保护缺口、或克制敌方核心）的英雄，"
+            "4. win_probability（0-100 整数）、winrate_assessment（<=44字）与 dodge_advice（<=40字）：\n"
+            "   - 仅基于已获取到的双方阵容克制/伤害构成/开团保护结构 + 己方可见位置胜率/近期总胜率/熟练度/补位情况，给出客观预估胜率（未选完时基于当前已知半场信息估算）。\n"
+            "   - 按均衡秒退标准给出 dodge_advice：win_probability < 40 输出“强烈建议秒退：<核心原因>”；40~44 输出“可考虑秒退：<核心原因>”；>= 45 输出“建议正常对局：<核心原因>”。\n"
+            "5. recommendations（熟练池优选，2~3 个）：优先从玩家的 preferred_pool / mastery_pool 中挑选契合当前分路与阵容的英雄；若池子为空或全被针对/禁用，再推荐版本万金油。\n"
+            "6. unfamiliar_recommendations（非熟练阵容契合，固定 3 个）：必须从 preferred_pool 和 mastery_pool **之外**挑选 3 个最切合当前分路与双方阵容（补足伤害类型 AP/AD、开团/前排/保护缺口、或克制敌方核心）的英雄，"
             "帮助玩家突破常用池限制；严禁与 recommendations 重复。\n"
-            "6. 两组均严禁推荐已被禁用（bans）或已被双方选走的英雄；所有字段必须用简短中文，方便玩家在倒计时内一眼看完。\n"
+            "7. 两组均严禁推荐已被禁用（bans）或已被双方选走的英雄；所有字段必须用简短中文，方便玩家在倒计时内一眼看完。\n"
             f"【当前选人JSON】{draft_json}"
         )
 
@@ -407,6 +419,9 @@ class AgyPreGameAdvisor:
                 unfamiliar_recommendations=unfamiliar_recs[:3],
                 swap_suggestion=str(data.get("swap_suggestion", "")).strip(),
                 teammate_notes=str(data.get("teammate_notes", "")).strip(),
+                win_probability=_parse_win_probability(data.get("win_probability")),
+                winrate_assessment=str(data.get("winrate_assessment", "")).strip(),
+                dodge_advice=str(data.get("dodge_advice", "")).strip(),
                 duration_sec=elapsed,
             )
 
@@ -432,17 +447,26 @@ class AgyPreGameAdvisor:
         return self._generate_plan_from_payload(payload, source_label="开局阵容阶段")
 
     def _generate_plan_from_payload(self, lineup_json: str, source_label: str) -> PreGamePlan:
+        dodge_rule = (
+            "本阶段处于选人定阵最后秒退窗口，请按均衡标准给出 dodge_advice：win_probability < 40 输出“强烈建议秒退：<原因>”；"
+            "40~44 输出“可考虑秒退：<原因>”；>= 45 输出“建议正常对局：<原因>”。"
+            if source_label == "选人定阵阶段"
+            else "本阶段已进入正式对局（无法秒退），dodge_advice 请输出“已开局正常对局：<核心翻盘/扩大优势点>”。"
+        )
         prompt = (
             f"你是王者段位英雄联盟战术教练。现在处于【{source_label}】，请基于双方 10 人完整阵容"
-            "（若 JSON 中附带了 ally_profiles 或 player_profiles 双方熟练度/近期位置/补位画像，请一并结合），"
-            "为玩家生成一份结构化、可直接照做的本局战术简报：\n"
-            "1. role_identity：明确玩家在这套 10 人阵容里的核心身份定位（如主C/副C/开团先手/边线单带/保排反手）。\n"
-            "2. skill_tips：本英雄最核心的技能用法提示（Q/W/E/R/被动核心连招、机制细节，以及针对敌方阵容必须捏住的关键技能）。\n"
-            "3. early_game（0-14分钟）：对线权、兵线处理、巢虫/第一条小龙与打野联动思路（有可靠画像时可指明帮绝活路或针对敌方补位路）。\n"
-            "4. mid_game（14-25分钟）：转线归属（中路/边路）、控视野与二三条小龙/先锋节奏。\n"
-            "5. late_game（25分钟后）：大龙/远古龙博弈与最终赢游戏条件。\n"
-            "6. teamfight_plan：团战站位、进场时机、优先集火或保护对象、最需防备的敌方关键技能。\n"
-            "7. compact_memory：压缩成 1~2 句话供局中实时 AI 继承记忆。\n"
+            "（若 JSON 中附带了 ally_profiles 或 player_profiles 双方熟练度/近期位置胜率/补位画像，请一并结合），"
+            "为玩家生成胜算评估与一份结构化、可直接照做的本局战术简报：\n"
+            "1. win_probability（0-100 整数）：综合 10 人阵容克制、团战协同与可见玩家胜率/熟练度/补位标记，客观估算己方本局胜率。\n"
+            "2. winrate_assessment（<=44字）：简明总结本局胜算与胜率情况（优劣势来源、核心风险点或关键绝活点）。\n"
+            f"3. dodge_advice（<=40字）：{dodge_rule}\n"
+            "4. role_identity：明确玩家在这套 10 人阵容里的核心身份定位（如主C/副C/开团先手/边线单带/保排反手）。\n"
+            "5. skill_tips：本英雄最核心的技能用法提示（Q/W/E/R/被动核心连招、机制细节，以及针对敌方阵容必须捏住的关键技能）。\n"
+            "6. early_game（0-14分钟）：对线权、兵线处理、巢虫/第一条小龙与打野联动思路（有可靠画像时可指明帮绝活路或针对敌方补位路）。\n"
+            "7. mid_game（14-25分钟）：转线归属（中路/边路）、控视野与二三条小龙/先锋节奏。\n"
+            "8. late_game（25分钟后）：大龙/远古龙博弈与最终赢游戏条件。\n"
+            "9. teamfight_plan：团战站位、进场时机、优先集火或保护对象、最需防备的敌方关键技能。\n"
+            "10. compact_memory：压缩成 1~2 句话供局中实时 AI 继承记忆。\n"
             "所有内容必须紧扣具体英雄互动，极度精炼、不说套话；绝不编造匿名或缺失玩家的数据。\n"
             f"【双方阵容JSON】{lineup_json}"
         )
@@ -468,6 +492,9 @@ class AgyPreGameAdvisor:
         return PreGamePlan(
             role_identity=str(data.get("role_identity", "")).strip(),
             skill_tips=str(data.get("skill_tips", "")).strip(),
+            win_probability=_parse_win_probability(data.get("win_probability")),
+            winrate_assessment=str(data.get("winrate_assessment", "")).strip(),
+            dodge_advice=str(data.get("dodge_advice", "")).strip(),
             early_game=str(data.get("early_game", "")).strip(),
             mid_game=str(data.get("mid_game", "")).strip(),
             late_game=str(data.get("late_game", "")).strip(),
@@ -788,6 +815,16 @@ class AgyCoachSession:
                 if len(self._stderr_tail) > 50:
                     self._stderr_tail.pop(0)
                 logger.debug("agy stderr: %s", text)
+
+
+def _parse_win_probability(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return None
+    return max(0, min(100, val))
 
 
 def _normalize_urgency(raw: str) -> str:

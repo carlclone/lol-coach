@@ -255,6 +255,13 @@ def render_match_markdown(record: dict[str, Any]) -> str:
             lines.append("")
             if rec.get("draft_summary"):
                 lines.append(f"- **阵容判断**：{rec['draft_summary']}")
+            win_prob = rec.get("win_probability")
+            win_assess = rec.get("winrate_assessment", "")
+            if win_prob is not None or win_assess:
+                prob_prefix = f"{win_prob}% · " if win_prob is not None else ""
+                lines.append(f"- **胜算评估**：{prob_prefix}{win_assess}")
+            if rec.get("dodge_advice"):
+                lines.append(f"- **秒退建议**：{rec['dodge_advice']}")
             if rec.get("swap_suggestion"):
                 lines.append(f"- **换位建议**：{rec['swap_suggestion']}")
             if rec.get("teammate_notes"):
@@ -292,6 +299,13 @@ def render_match_markdown(record: dict[str, Any]) -> str:
         )
         lines.append("")
         lines.append(f"- **身份定位**：{plan.get('role_identity', '')}")
+        plan_prob = plan.get("win_probability")
+        plan_assess = plan.get("winrate_assessment", "")
+        if plan_prob is not None or plan_assess:
+            prob_prefix = f"{plan_prob}% · " if plan_prob is not None else ""
+            lines.append(f"- **胜算评估**：{prob_prefix}{plan_assess}")
+        if plan.get("dodge_advice"):
+            lines.append(f"- **秒退建议**：{plan['dodge_advice']}")
         if plan.get("skill_tips"):
             lines.append(f"- **技能核心**：{plan['skill_tips']}")
         if plan.get("early_game"):
@@ -573,6 +587,9 @@ class MatchArchiveManager:
                     "draft_summary": advice.draft_summary,
                     "swap_suggestion": advice.swap_suggestion,
                     "teammate_notes": advice.teammate_notes,
+                    "win_probability": advice.win_probability,
+                    "winrate_assessment": advice.winrate_assessment,
+                    "dodge_advice": advice.dodge_advice,
                     "recommendations": [
                         {"champion": r.champion, "reason": r.reason}
                         for r in advice.recommendations
@@ -636,6 +653,9 @@ class MatchArchiveManager:
                 "source": source,
                 "champion": resolved_champ,
                 "role_identity": plan.role_identity,
+                "win_probability": plan.win_probability,
+                "winrate_assessment": plan.winrate_assessment,
+                "dodge_advice": plan.dodge_advice,
                 "skill_tips": plan.skill_tips,
                 "early_game": plan.early_game,
                 "mid_game": plan.mid_game,

@@ -161,7 +161,11 @@ class PlayerProfile:
             pos_str = "/".join(
                 f"{p.label}({p.games}场{p.winrate_pct}%)" for p in self.recent_positions[:2]
             )
-            parts.append(f"近期主玩:{pos_str}")
+            overall_wr = int(round(self.recent_wins / self.recent_games * 100)) if self.recent_games > 0 else 0
+            if self.recent_games >= 3:
+                parts.append(f"近{self.recent_games}场胜率:{overall_wr}% | 近期主玩:{pos_str}")
+            else:
+                parts.append(f"近期主玩:{pos_str}")
         elif self.history_hidden:
             parts.append("近期战绩隐藏")
 

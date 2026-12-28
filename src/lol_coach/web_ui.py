@@ -240,6 +240,9 @@ def create_demo_match_archive(cfg: AppConfig) -> str:
         draft_pick,
         ChampPickAdvice(
             draft_summary="我方已有剑魔+佛耶戈+泰坦，缺稳定AP先手与游走支援节奏",
+            win_probability=49,
+            winrate_assessment="补足AP先手后阵容接近均势，需注意打野前期节奏",
+            dodge_advice="建议正常对局：阵容开团与抓单链路完整",
             recommendations=[
                 ChampRecommendation("阿狸", "配泰坦/佛耶戈秒人极强，打发条有推线游走权且6级防盲僧"),
                 ChampRecommendation("辛德拉", "补足高爆发AP，中后期超远距离先手压制金克丝"),
@@ -254,6 +257,9 @@ def create_demo_match_archive(cfg: AppConfig) -> str:
     mgr.record_pregame_plan(
         PreGamePlan(
             role_identity="中期节奏发动机与侧翼抓单核心（配合泰坦/佛耶戈控图）",
+            win_probability=52,
+            winrate_assessment="我方开团抓单点多，中期节奏主动权高于敌方",
+            dodge_advice="建议正常对局：双C输出环境较好，抓单容错高",
             skill_tips="W加速走位骗发条Q，R贴脸起手保E魅惑命中；团战始终捏住一段R防盲僧踢回与鳄鱼闪W",
             early_game="抢2级中路线权压发条补刀，6级后推线先靠上河道帮佛耶戈控第一波巢虫",
             mid_game="下路换线后转边线单带，利用大招机动性先推线再靠中抢二三条小龙河道视野",

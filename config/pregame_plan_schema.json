@@ -5,6 +5,20 @@
       "type": "string",
       "description": "Your core identity/role in this specific 10-champion matchup in Simplified Chinese, <= 34 chars."
     },
+    "win_probability": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Estimated ally win probability percentage (0-100) for the finalized 10-champion lineup and visible player profiles."
+    },
+    "winrate_assessment": {
+      "type": "string",
+      "description": "Concise Chinese summary of the finalized 10-player winrate/odds outlook (comp matchup + visible winrates/autofill/mastery), <= 44 chars."
+    },
+    "dodge_advice": {
+      "type": "string",
+      "description": "Concise Chinese final dodge decision during champ select finalization (<40%: 强烈建议秒退; 40-44%: 可考虑秒退; >=45%: 建议正常对局) with brief reason, <= 40 chars."
+    },
     "skill_tips": {
       "type": "string",
       "description": "Core champion ability usage, key combos, passive/reset mechanics, and which key skill to hold against enemy threats (Q/W/E/R), in Simplified Chinese, <= 56 chars."
@@ -32,6 +46,9 @@
   },
   "required": [
     "role_identity",
+    "win_probability",
+    "winrate_assessment",
+    "dodge_advice",
     "skill_tips",
     "early_game",
     "mid_game",

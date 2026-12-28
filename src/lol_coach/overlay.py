@@ -62,6 +62,34 @@ class _OverlayCommand:
     duration_sec: float = 0.0
 
 
+def _format_winrate_row(win_prob: int | None, assessment: str) -> str:
+    if win_prob is not None and assessment:
+        return f"预估 {win_prob}% · {assessment}"
+    if win_prob is not None:
+        return f"预估胜率 {win_prob}%"
+    return assessment
+
+
+def _winrate_color(win_prob: int | None) -> str:
+    if win_prob is None:
+        return "#38BDF8"
+    if win_prob < 40:
+        return "#FB7185"
+    if win_prob < 45:
+        return "#FBBF24"
+    if win_prob >= 53:
+        return "#34D399"
+    return "#38BDF8"
+
+
+def _dodge_color(dodge_advice: str, win_prob: int | None) -> str:
+    if "强烈建议秒退" in dodge_advice or (win_prob is not None and win_prob < 40):
+        return "#FB7185"
+    if "可考虑秒退" in dodge_advice or (win_prob is not None and win_prob < 45):
+        return "#FBBF24"
+    return "#34D399"
+
+
 class ClickThroughOverlay:
     """Borderless, always-on-top, click-through floating overlay for pre-game cards & in-game macro bar."""
 
@@ -556,6 +584,11 @@ class ClickThroughOverlay:
             self._meta_lbl.configure(text=f"{advice.duration_sec:.1f}s" if advice.duration_sec > 0 else "")
 
         rows: list[tuple[str, str, str]] = []
+        wr_text = _format_winrate_row(advice.win_probability, advice.winrate_assessment)
+        if wr_text:
+            rows.append(("胜算评估", _winrate_color(advice.win_probability), wr_text))
+        if advice.dodge_advice:
+            rows.append(("秒退建议", _dodge_color(advice.dodge_advice, advice.win_probability), advice.dodge_advice))
         if advice.swap_suggestion:
             swap_color = (
                 "#34D399"
@@ -604,7 +637,13 @@ class ClickThroughOverlay:
         if self._meta_lbl:
             self._meta_lbl.configure(text=f"{plan.duration_sec:.1f}s" if plan.duration_sec > 0 else "")
 
-        self._set_detail_rows(
+        plan_rows: list[tuple[str, str, str]] = []
+        wr_text = _format_winrate_row(plan.win_probability, plan.winrate_assessment)
+        if wr_text:
+            plan_rows.append(("胜算评估", _winrate_color(plan.win_probability), wr_text))
+        if plan.dodge_advice:
+            plan_rows.append(("秒退建议", _dodge_color(plan.dodge_advice, plan.win_probability), plan.dodge_advice))
+        plan_rows.extend(
             [
                 ("技能核心", "#C084FC", plan.skill_tips),
                 ("前期 0-14m", "#38BDF8", plan.early_game),
@@ -613,6 +652,7 @@ class ClickThroughOverlay:
                 ("团战打法", "#FB7185", plan.teamfight_plan),
             ]
         )
+        self._set_detail_rows(plan_rows)
         self._current_view = "pregame_plan"
         self._show_and_schedule_hide(duration_sec)
 
@@ -656,7 +696,9 @@ class ClickThroughOverlay:
 
             # Section 1: Pinned Pre-game Tactical Plan (if available)
             if plan is not None:
+                wr_text = _format_winrate_row(plan.win_probability, plan.winrate_assessment)
                 for tag, tag_fg, body in (
+                    ("胜算评估", _winrate_color(plan.win_probability), wr_text),
                     ("技能核心", "#C084FC", plan.skill_tips),
                     ("前期 0-14m", "#38BDF8", plan.early_game),
                     ("中期 14-25m", "#34D399", plan.mid_game),
