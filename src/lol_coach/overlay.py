@@ -567,8 +567,12 @@ class ClickThroughOverlay:
         if advice.teammate_notes:
             rows.append(("队友画像", "#C084FC", advice.teammate_notes))
         rows.extend(
-            (f"推荐 {idx + 1}", "#FBBF24", f"{rec.champion} — {rec.reason}")
+            (f"常用 {idx + 1}", "#FBBF24", f"{rec.champion} — {rec.reason}")
             for idx, rec in enumerate(advice.recommendations)
+        )
+        rows.extend(
+            (f"阵容 {idx + 1}", "#38BDF8", f"{rec.champion} — {rec.reason}")
+            for idx, rec in enumerate(advice.unfamiliar_recommendations)
         )
         self._set_detail_rows(rows)
         self._current_view = "champ_picks"

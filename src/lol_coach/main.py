@@ -69,18 +69,21 @@ def _match_hotkey(key: keyboard.Key | keyboard.KeyCode | None, target_name: str)
 
 def _log_champ_picks(advice: ChampPickAdvice) -> None:
     rec_text = " | ".join(f"{r.champion}({r.reason})" for r in advice.recommendations)
+    unfam_text = " | ".join(f"{r.champion}({r.reason})" for r in advice.unfamiliar_recommendations)
     extra_parts: list[str] = []
     if advice.swap_suggestion:
         extra_parts.append(f"换位:{advice.swap_suggestion}")
     if advice.teammate_notes:
         extra_parts.append(f"画像:{advice.teammate_notes}")
     extra_str = f" [{' | '.join(extra_parts)}]" if extra_parts else ""
+    unfam_str = f" || 阵容补强(非熟练): {unfam_text}" if unfam_text else ""
     logger.info(
-        "[局前BP推荐 %.1fs] %s%s => %s",
+        "[局前BP推荐 %.1fs] %s%s => 常用: %s%s",
         advice.duration_sec,
         advice.draft_summary,
         extra_str,
         rec_text,
+        unfam_str,
     )
 
 
@@ -264,7 +267,7 @@ class LiveCoachRunner:
                     else:
                         _log_champ_picks(advice)
                         self._archive.record_champ_pick(cur_draft, advice)
-                        if advice.recommendations:
+                        if advice.recommendations or advice.unfamiliar_recommendations:
                             self._overlay.show_champ_picks(advice)
 
                 with self._pick_lock:

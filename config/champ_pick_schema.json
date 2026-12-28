@@ -22,7 +22,7 @@
         "properties": {
           "champion": {
             "type": "string",
-            "description": "Recommended champion name in Chinese."
+            "description": "Recommended champion name in Chinese from player's preferred_pool/mastery_pool when available."
           },
           "reason": {
             "type": "string",
@@ -31,7 +31,26 @@
         },
         "required": ["champion", "reason"]
       }
+    },
+    "unfamiliar_recommendations": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "properties": {
+          "champion": {
+            "type": "string",
+            "description": "Recommended champion name in Chinese OUTSIDE player's preferred_pool and mastery_pool that fits the current team comp and matchup."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Concise reason why this non-pool champion fits the draft/counter/team need, <= 28 chars."
+          }
+        },
+        "required": ["champion", "reason"]
+      }
     }
   },
-  "required": ["draft_summary", "swap_suggestion", "teammate_notes", "recommendations"]
+  "required": ["draft_summary", "swap_suggestion", "teammate_notes", "recommendations", "unfamiliar_recommendations"]
 }

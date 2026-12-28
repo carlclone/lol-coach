@@ -260,7 +260,13 @@ def render_match_markdown(record: dict[str, Any]) -> str:
             if rec.get("teammate_notes"):
                 lines.append(f"- **队友画像**：{rec['teammate_notes']}")
             for r_idx, item in enumerate(rec.get("recommendations") or [], 1):
-                lines.append(f"{r_idx}. **{item.get('champion', '')}** — {item.get('reason', '')}")
+                lines.append(f"{r_idx}. **【常用】{item.get('champion', '')}** — {item.get('reason', '')}")
+            unfamiliar = rec.get("unfamiliar_recommendations") or []
+            if unfamiliar:
+                lines.append("")
+                lines.append("**非熟练但切合阵容推荐：**")
+                for u_idx, item in enumerate(unfamiliar, 1):
+                    lines.append(f"{u_idx}. **【阵容】{item.get('champion', '')}** — {item.get('reason', '')}")
             lines.append("")
 
     lineup_profiles = record.get("lineup_profiles")
@@ -570,6 +576,10 @@ class MatchArchiveManager:
                     "recommendations": [
                         {"champion": r.champion, "reason": r.reason}
                         for r in advice.recommendations
+                    ],
+                    "unfamiliar_recommendations": [
+                        {"champion": r.champion, "reason": r.reason}
+                        for r in advice.unfamiliar_recommendations
                     ],
                     "duration_sec": round(advice.duration_sec, 2),
                     "raw_error": advice.raw_error,

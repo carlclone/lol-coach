@@ -126,6 +126,11 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
             {"champion": "阿狸", "reason": "配佛耶戈泰坦抓单极强"},
             {"champion": "岩雀", "reason": "限制盲僧鳄鱼突进"},
         ],
+        "unfamiliar_recommendations": [
+            {"champion": "加里奥", "reason": "全图支援保双C且补足魔抗前排"},
+            {"champion": "丽桑卓", "reason": "稳定点控克制盲僧进场"},
+            {"champion": "奥莉安娜", "reason": "配泰坦先手拉大打出团战爆发"},
+        ],
     }
     fake_pick_result = {
         "status": "SUCCESS",
@@ -140,6 +145,8 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
         advice = advisor.recommend_champions(_sample_mock_champ_select(finalized=False))
         assert len(advice.recommendations) == 2
         assert advice.recommendations[0].champion == "阿狸"
+        assert len(advice.unfamiliar_recommendations) == 3
+        assert advice.unfamiliar_recommendations[0].champion == "加里奥"
         assert "与打野换位" in advice.swap_suggestion
         assert "补位" in advice.teammate_notes
         assert "你是英雄联盟高分段 BP 教练" in m_send.call_args_list[0].args[0]
@@ -373,6 +380,11 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
         recommendations=[
             ChampRecommendation("阿狸", "配佛耶戈泰坦抓单强"),
             ChampRecommendation("岩雀", "限制盲僧突进"),
+        ],
+        unfamiliar_recommendations=[
+            ChampRecommendation("加里奥", "补足开团坦度与全图支援"),
+            ChampRecommendation("丽桑卓", "反制突进稳定点控"),
+            ChampRecommendation("妮蔻", "强开团控补足AP爆发"),
         ],
         duration_sec=1.8,
     )

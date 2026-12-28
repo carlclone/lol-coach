@@ -563,13 +563,30 @@
               .map(
                 (r, i) => `
               <div class="bp-rec-item">
-                <div class="bp-rec-hero">${i + 1}. ${esc(r.champion)}</div>
+                <div class="bp-rec-hero">常用 ${i + 1}. ${esc(r.champion)}</div>
                 <div class="bp-rec-reason">${esc(r.reason)}</div>
               </div>
             `
               )
               .join("")}
           </div>
+          ${
+            (rec.unfamiliar_recommendations || []).length
+              ? `<div class="bp-summary" style="color:#38bdf8;margin-top:8px">非熟练但切合阵容推荐</div>
+                 <div class="bp-rec-list">
+                   ${rec.unfamiliar_recommendations
+                     .map(
+                       (r, i) => `
+                     <div class="bp-rec-item">
+                       <div class="bp-rec-hero" style="color:#38bdf8">阵容 ${i + 1}. ${esc(r.champion)}</div>
+                       <div class="bp-rec-reason">${esc(r.reason)}</div>
+                     </div>
+                   `
+                     )
+                     .join("")}
+                 </div>`
+              : ""
+          }
         </div>
       `
       )
