@@ -156,12 +156,14 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
         assert "补位" in advice.winrate_assessment
         assert "可考虑秒退" in advice.dodge_advice
         assert "你是英雄联盟高分段 BP 教练" in m_send.call_args_list[0].args[0]
+        assert "中路、打野、AD位" in m_send.call_args_list[0].args[0]
 
         # Second turn reuses warm session with compact delta prompt
         advice2 = advisor.recommend_champions(_sample_mock_champ_select(finalized=False))
         assert len(advice2.recommendations) == 2
         assert m_start.call_count == 2  # start() is a no-op when is_alive() is True in real proc
         assert "【最新BP更新】" in m_send.call_args_list[1].args[0]
+        assert "中路、打野、AD位" in m_send.call_args_list[1].args[0]
 
         advisor.reset_pick_session()
         m_close.assert_called_once()

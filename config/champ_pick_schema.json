@@ -17,7 +17,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 100,
-      "description": "Estimated ally win probability percentage (0-100) based on current draft matchup, composition balance, and visible teammate winrates/mastery/autofill."
+      "description": "Estimated ally win probability percentage (0-100) prioritizing Mid, Jungle, and ADC matchups/profiles/autofill over Top and Support."
     },
     "winrate_assessment": {
       "type": "string",
