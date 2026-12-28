@@ -428,6 +428,11 @@ class LiveCoachRunner:
                 )
                 self._session.set_pregame_plan(plan)
                 self._overlay.show_pregame_plan(plan, champion=draft.my_champion)
+                threading.Thread(
+                    target=self._session.warm_session,
+                    daemon=True,
+                    name="ingame-warm",
+                ).start()
 
     def _run_loop(self) -> None:
         in_game = False
@@ -478,6 +483,11 @@ class LiveCoachRunner:
                 self._reset_pregame_tracking()
                 self._pregame_advisor.reset_pick_session()
                 self._trigger.reset()
+                threading.Thread(
+                    target=self._session.warm_session,
+                    daemon=True,
+                    name="ingame-warm",
+                ).start()
                 self._capturer.reset()
                 # Preserve pre-game tactical plan generated during Champ Select!
                 self._session.reset_match(keep_pregame_plan=True)

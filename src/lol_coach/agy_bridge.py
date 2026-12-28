@@ -558,6 +558,14 @@ class AgyCoachSession:
         with self._lock:
             return self._pregame_plan is not None and bool(self._pregame_plan.role_identity)
 
+    def warm_session(self) -> None:
+        """Pre-start the persistent in-game agy session in the background."""
+        with self._lock:
+            try:
+                self.start()
+            except Exception as exc:
+                logger.debug("Pre-warm in-game agy session skipped: %s", exc)
+
     def start(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
             return
@@ -707,16 +715,17 @@ class AgyCoachSession:
         if self._turns_in_session == 0:
             lines.append(
                 "你是一位王者段位英雄联盟实时宏观教练，只看全局大方向，不教微操。"
-                "你的每条建议都会直接显示在玩家游戏屏幕顶部的极简文字条上，因此必须极短、可执行、有因果。"
+                "【限时极速响应要求】玩家正在实时对局中，战机瞬息万变，务必在数秒内直接输出精炼 JSON，不要长篇思考！"
+                "你的建议会显示在游戏顶部极简文字条上，必须极短、可执行、有因果。"
             )
             lines.append(
                 "严格遵守：\n"
-                "1. 若本轮提供了全屏游戏截图路径，务必先用 read_file 查看该图（使用 high 分辨率），"
-                "同时结合主画面（兵线形态、血蓝与大招状态、视野）以及右下角小地图（双方全图站位、人数差、资源点动向）做判断。\n"
-                "2. direction 必须 <= 24 个中文字符，直接给明确动作（例如：推完中线抢小龙河道视野，别去上路）。\n"
-                "3. reason 必须 <= 30 个中文字符，点明核心依据（敌方位置/人数差/兵线/龙时间/装备差）。\n"
-                "4. 若当前局势平稳、与上条建议大方向一致且非玩家手动询问，设置 should_notify=false。\n"
-                "5. 严禁编造游戏画面和战况数据里没有的信息。"
+                "1. 若本轮提供了全屏游戏截图路径，先用 read_file 查看该图（使用 medium 分辨率即可，兼顾速度与小地图/血条清晰度），"
+                "结合主画面（兵线/血蓝/大招）与右下角小地图（站位/人数差/资源动向）做判断。\n"
+                "2. direction <= 24 个中文字符，直接给明确动作（例如：推完中线抢小龙河道视野，别去上路）。\n"
+                "3. reason <= 30 个中文字符，点明核心依据（敌方位置/人数差/兵线/龙时间/装备差）。\n"
+                "4. 若局势平稳、与上条大方向一致且非手动询问，设 should_notify=false。\n"
+                "5. 严禁编造画面和战况数据里没有的信息。"
             )
             if self._pregame_plan is not None and self._pregame_plan.role_identity:
                 p = self._pregame_plan
@@ -756,7 +765,7 @@ class AgyCoachSession:
 
         lines.append(f"【触发原因】{trigger_reason}")
         if screen_path is not None and screen_path.exists():
-            lines.append(f"【全屏游戏截图路径】{screen_path.resolve()} （请先调用 read_file 查看全屏主画面与右下角小地图再决策）")
+            lines.append(f"【全屏游戏截图路径】{screen_path.resolve()} （先用 read_file(medium分辨率) 快速看主画面与右下角小地图后立刻直出决策）")
         else:
             lines.append("【游戏截图】本轮未截取画面（游戏不在前台），请仅基于实时战况数据做宏观推演。")
         lines.append(f"【实时战况JSON】{compact_json}")

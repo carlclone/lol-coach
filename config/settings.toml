@@ -43,14 +43,14 @@ executable = "agy"
 # Local proxy injected into agy CLI subprocess environment
 http_proxy = "http://127.0.0.1:7890"
 https_proxy = "http://127.0.0.1:7890"
-# Default model (Gemini Hydrogen Medium)
-model = "gemini-4-hydrogen-medium"
+# Default model (Gemini Hydrogen Low)
+model = "gemini-4-hydrogen-low"
 # Optional model override for pre-game draft & tactical briefing (leave empty to reuse `model`)
 opening_model = "gemini-4-hydrogen-low"
 timeout_sec = 35.0
 pregame_timeout_sec = 45.0
 # Rotate persistent stream-json session after N turns to prevent context bloat
-max_turns_per_session = 18
+max_turns_per_session = 10
 frames_dir = "runtime/frames"
 schema_path = "config/decision_schema.json"
 champ_pick_schema_path = "config/champ_pick_schema.json"
