@@ -315,6 +315,8 @@ class LiveCoachRunner:
             if phase in {"None", "Lobby", "Matchmaking"}:
                 if self._last_plan_fp:
                     self._overlay.clear_pregame_plan()
+                if self._in_champ_select:
+                    self._overlay.hide()
                 self._archive.finish_pregame_only(end_reason=f"phase:{phase}")
                 self._reset_pregame_tracking()
                 self._pregame_advisor.reset_pick_session()

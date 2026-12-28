@@ -31,7 +31,7 @@ class OverlayConfig:
     width: int = 680
     alpha: float = 0.88
     display_seconds: float = 25.0
-    pregame_display_seconds: float = 75.0
+    pregame_display_seconds: float = 0.0
     plan_toggle_display_seconds: float = 20.0
     history_max_items: int = 8
     plan_button_enabled: bool = True

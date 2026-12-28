@@ -1206,5 +1206,33 @@ def test_pregame_does_not_show_analyzing_status() -> None:
         m_plan.assert_called_once_with(plan, champion="阿狸")
 
 
+def test_pregame_persistent_display_and_hide_on_lobby_exit() -> None:
+    from lol_coach.main import LiveCoachRunner
+
+    cfg = load_config()
+    assert cfg.overlay.pregame_display_seconds == 0.0
+    assert OverlayConfig().pregame_display_seconds == 0.0
+
+    cfg.archive.enabled = False
+    overlay = ClickThroughOverlay(cfg.overlay)
+    runner = LiveCoachRunner(cfg, overlay)
+
+    with (
+        patch.object(overlay, "hide") as m_hide,
+        patch.object(runner._lcu, "fetch_champ_select", return_value=None),
+        patch.object(runner._lcu, "get_gameflow_phase", return_value="Lobby"),
+    ):
+        # Not in champ select yet -> do not hide unrelated status messages
+        runner._handle_pregame(manual_now=False)
+        assert m_hide.call_count == 0
+
+        # Exiting champ select (e.g. dodge) -> hide the persistent pre-game card
+        runner._in_champ_select = True
+        runner._handle_pregame(manual_now=False)
+        assert m_hide.call_count == 1
+        assert runner._in_champ_select is False
+
+
+
 
 
