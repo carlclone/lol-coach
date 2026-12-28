@@ -1001,7 +1001,7 @@ def test_live_coach_runner_proactive_pregame_triggers_and_coalescing(tmp_path: P
 
     dispatched: list[tuple[str, bool]] = []
 
-    def _fake_dispatch(draft: ChampSelectSnapshot, manual_now: bool, status_msg: str) -> None:
+    def _fake_dispatch(draft: ChampSelectSnapshot, manual_now: bool) -> None:
         runner._record_pick_dispatch(draft, time.monotonic())
         dispatched.append((draft.my_position, draft.my_pick_in_progress))
 
@@ -1106,6 +1106,105 @@ def test_pregame_winrate_and_dodge_schemas_and_profile_summary() -> None:
         assert key in pick_schema["required"]
         assert key in plan_schema["properties"]
         assert key in plan_schema["required"]
+
+
+def test_pregame_does_not_show_analyzing_status() -> None:
+    import threading
+    from lol_coach.agy_bridge import ChampPickAdvice, ChampRecommendation, PreGamePlan
+    from lol_coach.lcu_client import ChampSelectSnapshot, DraftSlot
+    from lol_coach.main import LiveCoachRunner
+
+    cfg = load_config()
+    cfg.archive.enabled = False
+    overlay = ClickThroughOverlay(OverlayConfig())
+    runner = LiveCoachRunner(cfg, overlay)
+
+    pick_draft = ChampSelectSnapshot(
+        timer_phase="BAN_PICK",
+        local_cell_id=1,
+        my_position="middle",
+        my_champion="",
+        my_intent="",
+        my_pick_completed=False,
+        my_pick_in_progress=True,
+        ally_slots=[
+            DraftSlot(cell_id=1, position="middle", champion="", intent="", locked=False, is_local=True),
+        ],
+        enemy_slots=[],
+        ally_bans=[],
+        enemy_bans=[],
+        preferred_pool=["阿狸"],
+        my_preferred_positions=["middle"],
+    )
+    advice = ChampPickAdvice(
+        draft_summary="中单推荐",
+        recommendations=[ChampRecommendation(champion="阿狸", reason="稳定先手")],
+    )
+    done_evt = threading.Event()
+
+    def _fake_recommend(_draft: ChampSelectSnapshot) -> ChampPickAdvice:
+        done_evt.set()
+        return advice
+
+    final_draft = ChampSelectSnapshot(
+        timer_phase="FINALIZATION",
+        local_cell_id=1,
+        my_position="middle",
+        my_champion="阿狸",
+        my_intent="阿狸",
+        my_pick_completed=True,
+        my_pick_in_progress=False,
+        ally_slots=[
+            DraftSlot(cell_id=1, position="middle", champion="阿狸", intent="", locked=True, is_local=True),
+        ],
+        enemy_slots=[],
+        ally_bans=[],
+        enemy_bans=[],
+        preferred_pool=["阿狸"],
+        my_preferred_positions=["middle"],
+    )
+    plan = PreGamePlan(
+        role_identity="游走节奏中单",
+        skill_tips="主Q副W",
+        early_game="推线游走",
+        mid_game="抓边控龙",
+        late_game="E先手开团",
+        teamfight_plan="侧面找机会",
+        compact_memory="阿狸中单游走节奏",
+    )
+
+    with (
+        patch.object(overlay, "show_status") as m_status,
+        patch.object(overlay, "show_champ_picks") as m_picks,
+        patch.object(overlay, "show_pregame_plan") as m_plan,
+        patch.object(runner._pregame_advisor, "recommend_champions", side_effect=_fake_recommend),
+        patch.object(runner._pregame_advisor, "generate_plan_from_draft", return_value=plan),
+        patch.object(runner._session, "warm_session"),
+        patch.object(runner._lcu, "fetch_champ_select", return_value=pick_draft),
+    ):
+        runner._handle_pregame(manual_now=False)
+        assert done_evt.wait(timeout=2.0)
+        # Wait briefly for worker thread to finish delivering show_champ_picks
+        for _ in range(20):
+            if m_picks.called:
+                break
+            import time
+            time.sleep(0.02)
+
+        assert m_status.call_count == 0
+        m_picks.assert_called_once_with(advice)
+
+    with (
+        patch.object(overlay, "show_status") as m_status,
+        patch.object(overlay, "show_pregame_plan") as m_plan,
+        patch.object(runner._pregame_advisor, "generate_plan_from_draft", return_value=plan),
+        patch.object(runner._session, "warm_session"),
+        patch.object(runner._lcu, "fetch_champ_select", return_value=final_draft),
+    ):
+        runner._handle_pregame(manual_now=False)
+        assert m_status.call_count == 0
+        m_plan.assert_called_once_with(plan, champion="阿狸")
+
 
 
 

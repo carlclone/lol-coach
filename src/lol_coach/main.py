@@ -147,7 +147,7 @@ class LiveCoachRunner:
         self._pick_gen = 0
         self._pick_lock = threading.Lock()
         self._pick_in_flight = False
-        self._pending_pick: tuple[ChampSelectSnapshot, bool, str] | None = None
+        self._pending_pick: tuple[ChampSelectSnapshot, bool] | None = None
         self._in_game_lineup_profiles: dict[str, list[str]] | None = None
 
     def start_background(self) -> threading.Thread:
@@ -229,17 +229,15 @@ class LiveCoachRunner:
         self,
         draft: ChampSelectSnapshot,
         manual_now: bool,
-        status_msg: str,
     ) -> None:
         with self._pick_lock:
             gen = self._pick_gen
             if self._pick_in_flight:
-                self._pending_pick = (draft, manual_now, status_msg)
+                self._pending_pick = (draft, manual_now)
                 return
             self._pick_in_flight = True
             self._record_pick_dispatch(draft, time.monotonic())
 
-        self._overlay.show_status(status_msg, duration_sec=12.0)
         t = threading.Thread(
             target=self._run_pick_worker,
             args=(draft, manual_now, gen),
@@ -298,7 +296,7 @@ class LiveCoachRunner:
                         or self._stop_event.is_set()
                     ):
                         break
-                    next_draft, next_manual, next_status = pending
+                    next_draft, next_manual = pending
                     if next_draft.my_pick_completed:
                         break
                     if not next_manual and next_draft.pick_fingerprint() == self._last_pick_fp:
@@ -306,8 +304,6 @@ class LiveCoachRunner:
                     self._record_pick_dispatch(next_draft, time.monotonic())
                     cur_draft = next_draft
                     cur_manual = next_manual
-
-                self._overlay.show_status(next_status, duration_sec=12.0)
         finally:
             with self._pick_lock:
                 self._pick_in_flight = False
@@ -379,12 +375,7 @@ class LiveCoachRunner:
                 )
             )
             if should_recommend:
-                status_msg = (
-                    "正在分析分路匹配、换位建议与 BP 预选推荐..."
-                    if (initial_trigger and not draft.my_pick_in_progress)
-                    else "正在结合当前 BP 阵容与队友画像推荐英雄..."
-                )
-                self._dispatch_pick_recommendation(draft, manual_now, status_msg)
+                self._dispatch_pick_recommendation(draft, manual_now)
             return
 
         # Pick completed: stop any pending pick recommendations and close warm pick session
@@ -399,10 +390,6 @@ class LiveCoachRunner:
             final_fp = draft.final_fingerprint()
             if manual_now or final_fp != self._last_plan_fp:
                 self._last_plan_fp = final_fp
-                self._overlay.show_status(
-                    f"已锁定 {draft.my_champion}，正在生成本局身份定位、分阶段策略与团战打法...",
-                    duration_sec=15.0,
-                )
                 try:
                     plan = self._pregame_advisor.generate_plan_from_draft(draft)
                 except AgyAuthError as exc:
