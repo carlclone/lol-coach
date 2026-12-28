@@ -151,16 +151,190 @@ def _run_oneshot_json(
     return _parse_json_fallback(str(envelope.get("response", ""))), elapsed, ""
 
 
-class AgyPreGameAdvisor:
-    """Runs pre-game hero recommendations and full tactical briefings via local agy CLI."""
+class _StreamJsonProcess:
+    """Reusable persistent `agy --input-format stream-json --output-format stream-json` process."""
 
     def __init__(self, cfg: AgyConfig, cwd: Path) -> None:
         self._cfg = cfg
         self._cwd = cwd
+        self._proc: subprocess.Popen[str] | None = None
+        self._events_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self._stderr_tail: list[str] = []
 
-    def recommend_champions(self, draft: ChampSelectSnapshot) -> ChampPickAdvice:
+    @property
+    def stderr_tail(self) -> list[str]:
+        return self._stderr_tail
+
+    def is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def start(self, *, model: str, schema_path: Path, add_dir: Path | None = None) -> None:
+        if self.is_alive():
+            return
+
+        exe = _resolve_agy_exe(self._cfg)
+        cmd = [
+            exe,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--model",
+            model,
+        ]
+        if add_dir is not None:
+            add_dir.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--add-dir", str(add_dir.resolve())])
+        cmd.extend(
+            [
+                "--json-schema",
+                str(schema_path.resolve()),
+                "--disable-slash-commands",
+            ]
+        )
+        if self._cfg.dangerously_skip_permissions:
+            cmd.append("--dangerously-skip-permissions")
+
+        logger.info("Starting persistent agy session: %s", " ".join(cmd))
+        self._events_q = queue.Queue()
+        self._stderr_tail.clear()
+
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._proc = subprocess.Popen(
+            cmd,
+            cwd=str(self._cwd),
+            env=build_agy_env(self._cfg),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=creationflags,
+        )
+
+        threading.Thread(target=self._read_stdout, daemon=True, name="agy-stdout").start()
+        threading.Thread(target=self._read_stderr, daemon=True, name="agy-stderr").start()
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    def send_turn(self, prompt: str, timeout: float) -> dict[str, Any]:
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            raise RuntimeError("agy 进程未启动或已退出。")
+
+        while not self._events_q.empty():
+            try:
+                self._events_q.get_nowait()
+            except queue.Empty:
+                break
+
+        payload = {"event": "user", "message": {"content": prompt}}
+        try:
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+        except OSError as exc:
+            self.close()
+            return {"status": "ERROR", "error": f"写入 agy stdin 失败: {exc}"}
+
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("agy turn timed out after %.1fs; restarting session.", timeout)
+                self.close()
+                return {"status": "ERROR", "error": f"agy 响应超时({timeout:.0f}s)"}
+            try:
+                ev = self._events_q.get(timeout=min(0.5, remaining))
+            except queue.Empty:
+                if proc.poll() is not None:
+                    stderr_msg = "\n".join(self._stderr_tail[-8:])
+                    self.close()
+                    return {"status": "ERROR", "error": f"agy 进程意外退出: {stderr_msg}"}
+                continue
+
+            if ev is None:
+                stderr_msg = "\n".join(self._stderr_tail[-8:])
+                self.close()
+                return {"status": "ERROR", "error": f"agy stdout 关闭: {stderr_msg}"}
+
+            if ev.get("event") == "result":
+                result = ev.get("result")
+                if isinstance(result, dict):
+                    return result
+                return {"status": "ERROR", "error": f"非预期 result 结构: {ev}"}
+
+    def _read_stdout(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    self._events_q.put(json.loads(line))
+                except json.JSONDecodeError:
+                    logger.debug("Non-JSON stdout from agy: %s", line[:200])
+        finally:
+            self._events_q.put(None)
+
+    def _read_stderr(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stderr is None:
+            return
+        for line in proc.stderr:
+            text = line.rstrip()
+            if text:
+                self._stderr_tail.append(text)
+                if len(self._stderr_tail) > 50:
+                    self._stderr_tail.pop(0)
+                logger.debug("agy stderr: %s", text)
+
+
+class AgyPreGameAdvisor:
+    """Runs pre-game hero recommendations (persistent warm session) and tactical briefings."""
+
+    def __init__(self, cfg: AgyConfig, cwd: Path) -> None:
+        self._cfg = cfg
+        self._cwd = cwd
+        self._pick_proc = _StreamJsonProcess(cfg, cwd)
+        self._pick_turns = 0
+        self._pick_lock = threading.Lock()
+
+    def reset_pick_session(self) -> None:
+        """Close the persistent BP pick session once Champ Select finishes or resets."""
+        with self._pick_lock:
+            self._pick_turns = 0
+            self._pick_proc.close()
+
+    def close(self) -> None:
+        self.reset_pick_session()
+
+    def _build_pick_prompt(self, draft: ChampSelectSnapshot, *, is_first_turn: bool) -> str:
         draft_json = json.dumps(draft.to_compact_dict(), ensure_ascii=False)
-        prompt = (
+        if not is_first_turn:
+            return (
+                "【最新BP更新】请结合最新已选/预选/禁用/分路变化，立刻更新换位建议、队友画像提醒与 2~3 个最适合当前局面的推荐英雄"
+                "（严禁推荐已被禁用或已被选走的英雄，保持简短中文）。\n"
+                f"【当前选人JSON】{draft_json}"
+            )
+        return (
             "你是英雄联盟高分段 BP 教练。请根据当前选人阶段双方已选/预选/禁用英雄、玩家分路与常用英雄池，"
             "以及可见队友的熟练度/近期分路/补位标记（ally_profiles），给出换位建议、队友画像提醒，并推荐 2~3 个当前最适合选用的英雄。\n"
             "要求：\n"
@@ -174,31 +348,55 @@ class AgyPreGameAdvisor:
             "5. 所有字段必须用简短中文，方便玩家在倒计时内一眼看完。\n"
             f"【当前选人JSON】{draft_json}"
         )
-        data, elapsed, err = _run_oneshot_json(
-            cfg=self._cfg,
-            cwd=self._cwd,
-            prompt=prompt,
-            schema_path=self._cfg.champ_pick_schema_path,
-            timeout_sec=self._cfg.pregame_timeout_sec,
-        )
-        if err:
-            return ChampPickAdvice(draft_summary="", recommendations=[], duration_sec=elapsed, raw_error=err)
 
-        recs = [
-            ChampRecommendation(
-                champion=str(item.get("champion", "")).strip(),
-                reason=str(item.get("reason", "")).strip(),
+    def recommend_champions(self, draft: ChampSelectSnapshot) -> ChampPickAdvice:
+        with self._pick_lock:
+            if self._pick_turns >= 12 or not self._pick_proc.is_alive():
+                if self._pick_turns > 0:
+                    self._pick_proc.close()
+                    self._pick_turns = 0
+
+            model = self._cfg.opening_model.strip() or self._cfg.model
+            self._pick_proc.start(
+                model=model,
+                schema_path=self._cfg.champ_pick_schema_path,
             )
-            for item in data.get("recommendations", [])
-            if isinstance(item, dict) and item.get("champion")
-        ]
-        return ChampPickAdvice(
-            draft_summary=str(data.get("draft_summary", "")).strip(),
-            recommendations=recs[:3],
-            swap_suggestion=str(data.get("swap_suggestion", "")).strip(),
-            teammate_notes=str(data.get("teammate_notes", "")).strip(),
-            duration_sec=elapsed,
-        )
+            is_first = self._pick_turns == 0
+            prompt = self._build_pick_prompt(draft, is_first_turn=is_first)
+
+            t0 = time.monotonic()
+            result_payload = self._pick_proc.send_turn(prompt, timeout=self._cfg.pregame_timeout_sec)
+            elapsed = time.monotonic() - t0
+
+            status = str(result_payload.get("status", "ERROR"))
+            if status != "SUCCESS":
+                err = str(result_payload.get("error") or "\n".join(self._pick_proc.stderr_tail[-5:]))
+                self._pick_proc.close()
+                self._pick_turns = 0
+                if "auth" in err.lower() or "sign in" in err.lower():
+                    raise AgyAuthError("agy CLI 未登录，请先配置代理并在终端运行 `agy` 完成登录。")
+                return ChampPickAdvice(draft_summary="", recommendations=[], duration_sec=elapsed, raw_error=err)
+
+            self._pick_turns += 1
+            data = result_payload.get("structured_output")
+            if not isinstance(data, dict):
+                data = _parse_json_fallback(str(result_payload.get("response", "")))
+
+            recs = [
+                ChampRecommendation(
+                    champion=str(item.get("champion", "")).strip(),
+                    reason=str(item.get("reason", "")).strip(),
+                )
+                for item in data.get("recommendations", [])
+                if isinstance(item, dict) and item.get("champion")
+            ]
+            return ChampPickAdvice(
+                draft_summary=str(data.get("draft_summary", "")).strip(),
+                recommendations=recs[:3],
+                swap_suggestion=str(data.get("swap_suggestion", "")).strip(),
+                teammate_notes=str(data.get("teammate_notes", "")).strip(),
+                duration_sec=elapsed,
+            )
 
     def generate_plan_from_draft(self, draft: ChampSelectSnapshot) -> PreGamePlan:
         draft_json = json.dumps(draft.to_compact_dict(), ensure_ascii=False)

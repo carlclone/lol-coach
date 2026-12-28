@@ -127,12 +127,31 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
             {"champion": "岩雀", "reason": "限制盲僧鳄鱼突进"},
         ],
     }
-    with patch("lol_coach.agy_bridge._run_oneshot_json", return_value=(fake_pick_json, 1.5, "")):
+    fake_pick_result = {
+        "status": "SUCCESS",
+        "structured_output": fake_pick_json,
+    }
+    with (
+        patch.object(advisor._pick_proc, "start") as m_start,
+        patch.object(advisor._pick_proc, "is_alive", side_effect=[False, True]),
+        patch.object(advisor._pick_proc, "send_turn", return_value=fake_pick_result) as m_send,
+        patch.object(advisor._pick_proc, "close") as m_close,
+    ):
         advice = advisor.recommend_champions(_sample_mock_champ_select(finalized=False))
-    assert len(advice.recommendations) == 2
-    assert advice.recommendations[0].champion == "阿狸"
-    assert "与打野换位" in advice.swap_suggestion
-    assert "补位" in advice.teammate_notes
+        assert len(advice.recommendations) == 2
+        assert advice.recommendations[0].champion == "阿狸"
+        assert "与打野换位" in advice.swap_suggestion
+        assert "补位" in advice.teammate_notes
+        assert "你是英雄联盟高分段 BP 教练" in m_send.call_args_list[0].args[0]
+
+        # Second turn reuses warm session with compact delta prompt
+        advice2 = advisor.recommend_champions(_sample_mock_champ_select(finalized=False))
+        assert len(advice2.recommendations) == 2
+        assert m_start.call_count == 2  # start() is a no-op when is_alive() is True in real proc
+        assert "【最新BP更新】" in m_send.call_args_list[1].args[0]
+
+        advisor.reset_pick_session()
+        m_close.assert_called_once()
 
     fake_plan_json = {
         "role_identity": "中期节奏发动机与侧翼抓单核心",
@@ -934,4 +953,94 @@ def test_web_ui_config_get_and_update_persists_toml(tmp_path: Path) -> None:
     # Direct helper call also works
     save_config_updates(reloaded, {"model": "gemini-4-hydrogen-low"})
     assert load_config(cfg_file).agy.model == "gemini-4-hydrogen-low"
+
+
+def test_live_coach_runner_proactive_pregame_triggers_and_coalescing(tmp_path: Path) -> None:
+    import time
+    from lol_coach.lcu_client import ChampSelectSnapshot, DraftSlot
+    from lol_coach.main import LiveCoachRunner
+
+    cfg = load_config()
+    cfg.archive.enabled = False
+    overlay = ClickThroughOverlay(OverlayConfig())
+    runner = LiveCoachRunner(cfg, overlay)
+
+    dispatched: list[tuple[str, bool]] = []
+
+    def _fake_dispatch(draft: ChampSelectSnapshot, manual_now: bool, status_msg: str) -> None:
+        runner._record_pick_dispatch(draft, time.monotonic())
+        dispatched.append((draft.my_position, draft.my_pick_in_progress))
+
+    def _make_draft(
+        *,
+        phase: str = "BAN_PICK",
+        my_pos: str = "middle",
+        my_turn: bool = False,
+        enemy_locked: str = "",
+        bans: list[str] | None = None,
+    ) -> ChampSelectSnapshot:
+        return ChampSelectSnapshot(
+            timer_phase=phase,
+            local_cell_id=1,
+            my_position=my_pos,
+            my_champion="",
+            my_intent="",
+            my_pick_completed=False,
+            my_pick_in_progress=my_turn,
+            ally_slots=[
+                DraftSlot(cell_id=1, position=my_pos, champion="", intent="", locked=False, is_local=True),
+                DraftSlot(cell_id=2, position="jungle", champion="", intent="", locked=False),
+            ],
+            enemy_slots=[
+                DraftSlot(
+                    cell_id=6,
+                    position="middle",
+                    champion=enemy_locked,
+                    intent="",
+                    locked=bool(enemy_locked),
+                ),
+            ],
+            ally_bans=bans or [],
+            enemy_bans=[],
+            preferred_pool=["阿狸"],
+            my_preferred_positions=["middle"],
+        )
+
+    with (
+        patch.object(runner, "_dispatch_pick_recommendation", side_effect=_fake_dispatch),
+        patch.object(runner._lcu, "fetch_champ_select") as m_fetch,
+    ):
+        # 1. PLANNING initial trigger
+        m_fetch.return_value = _make_draft(phase="PLANNING", my_pos="middle", my_turn=False)
+        runner._handle_pregame(manual_now=False)
+        assert dispatched == [("middle", False)]
+
+        # 2. Position swapped -> triggers immediately without waiting for my_turn
+        m_fetch.return_value = _make_draft(phase="BAN_PICK", my_pos="utility", my_turn=False)
+        runner._handle_pregame(manual_now=False)
+        assert dispatched == [("middle", False), ("utility", False)]
+
+        # 3. Pre-pick enemy lock after debounce -> triggers proactively before my_turn
+        runner._last_pick_ts = time.monotonic() - 6.0
+        m_fetch.return_value = _make_draft(
+            phase="BAN_PICK",
+            my_pos="utility",
+            my_turn=False,
+            enemy_locked="劫",
+        )
+        runner._handle_pregame(manual_now=False)
+        assert len(dispatched) == 3
+
+        # 4. It just became my turn with a new ban -> triggers immediately (zero cooldown)
+        m_fetch.return_value = _make_draft(
+            phase="BAN_PICK",
+            my_pos="utility",
+            my_turn=True,
+            enemy_locked="劫",
+            bans=["锤石"],
+        )
+        runner._handle_pregame(manual_now=False)
+        assert len(dispatched) == 4
+        assert dispatched[-1] == ("utility", True)
+
 

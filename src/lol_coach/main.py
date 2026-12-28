@@ -123,6 +123,15 @@ class LiveCoachRunner:
         self._last_pick_fp = ""
         self._last_plan_fp = ""
         self._last_pick_ts = 0.0
+        self._last_pick_pos = ""
+        self._last_pick_turn = False
+        self._last_locked_count = 0
+        self._last_ban_count = 0
+        self._in_champ_select = False
+        self._pick_gen = 0
+        self._pick_lock = threading.Lock()
+        self._pick_in_flight = False
+        self._pending_pick: tuple[ChampSelectSnapshot, bool, str] | None = None
         self._in_game_lineup_profiles: dict[str, list[str]] | None = None
 
     def start_background(self) -> threading.Thread:
@@ -145,6 +154,7 @@ class LiveCoachRunner:
             except Exception:
                 pass
         self._archive.finish_match(end_reason="interrupted")
+        self._pregame_advisor.close()
         self._session.close()
         self._collector.close()
         self._lcu.close()
@@ -176,6 +186,111 @@ class LiveCoachRunner:
         except Exception as exc:
             logger.warning("Could not start hotkey listener: %s", exc)
 
+    def _reset_pregame_tracking(self) -> None:
+        with self._pick_lock:
+            self._pick_gen += 1
+            self._pending_pick = None
+        self._in_champ_select = False
+        self._last_pick_fp = ""
+        self._last_plan_fp = ""
+        self._last_pick_ts = 0.0
+        self._last_pick_pos = ""
+        self._last_pick_turn = False
+        self._last_locked_count = 0
+        self._last_ban_count = 0
+
+    def _record_pick_dispatch(self, draft: ChampSelectSnapshot, now: float) -> None:
+        self._last_pick_fp = draft.pick_fingerprint()
+        self._last_pick_ts = now
+        self._last_pick_pos = draft.my_position
+        self._last_pick_turn = draft.my_pick_in_progress
+        self._last_locked_count = sum(
+            1 for s in draft.ally_slots if s.locked and s.champion
+        ) + sum(1 for s in draft.enemy_slots if s.locked and s.champion)
+        self._last_ban_count = len(set(draft.ally_bans + draft.enemy_bans))
+
+    def _dispatch_pick_recommendation(
+        self,
+        draft: ChampSelectSnapshot,
+        manual_now: bool,
+        status_msg: str,
+    ) -> None:
+        with self._pick_lock:
+            gen = self._pick_gen
+            if self._pick_in_flight:
+                self._pending_pick = (draft, manual_now, status_msg)
+                return
+            self._pick_in_flight = True
+            self._record_pick_dispatch(draft, time.monotonic())
+
+        self._overlay.show_status(status_msg, duration_sec=12.0)
+        t = threading.Thread(
+            target=self._run_pick_worker,
+            args=(draft, manual_now, gen),
+            daemon=True,
+            name="bp-pick-worker",
+        )
+        t.start()
+
+    def _run_pick_worker(
+        self,
+        draft: ChampSelectSnapshot,
+        manual_now: bool,
+        gen: int,
+    ) -> None:
+        cur_draft = draft
+        cur_manual = manual_now
+        cur_gen = gen
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    advice = self._pregame_advisor.recommend_champions(cur_draft)
+                except AgyAuthError as exc:
+                    logger.error("%s", exc)
+                    self._overlay.show_status(str(exc), duration_sec=10.0)
+                    break
+                except Exception as exc:
+                    logger.exception("Pre-game hero recommendation failed: %s", exc)
+                    advice = None
+
+                with self._pick_lock:
+                    stale = cur_gen != self._pick_gen or not self._in_champ_select
+
+                if not stale and advice is not None:
+                    if advice.raw_error:
+                        logger.warning("Pre-game recommendation error: %s", advice.raw_error)
+                        if cur_manual:
+                            self._overlay.show_status("BP 推荐超时或失败，可按 F8 重试", duration_sec=5.0)
+                    else:
+                        _log_champ_picks(advice)
+                        self._archive.record_champ_pick(cur_draft, advice)
+                        if advice.recommendations:
+                            self._overlay.show_champ_picks(advice)
+
+                with self._pick_lock:
+                    pending = self._pending_pick
+                    self._pending_pick = None
+                    if (
+                        pending is None
+                        or cur_gen != self._pick_gen
+                        or not self._in_champ_select
+                        or self._stop_event.is_set()
+                    ):
+                        break
+                    next_draft, next_manual, next_status = pending
+                    if next_draft.my_pick_completed:
+                        break
+                    if not next_manual and next_draft.pick_fingerprint() == self._last_pick_fp:
+                        break
+                    self._record_pick_dispatch(next_draft, time.monotonic())
+                    cur_draft = next_draft
+                    cur_manual = next_manual
+
+                self._overlay.show_status(next_status, duration_sec=12.0)
+        finally:
+            with self._pick_lock:
+                self._pick_in_flight = False
+
     def _handle_pregame(self, manual_now: bool) -> None:
         draft = self._lcu.fetch_champ_select()
         if draft is None:
@@ -184,8 +299,8 @@ class LiveCoachRunner:
                 if self._last_plan_fp:
                     self._overlay.clear_pregame_plan()
                 self._archive.finish_pregame_only(end_reason=f"phase:{phase}")
-                self._last_pick_fp = ""
-                self._last_plan_fp = ""
+                self._reset_pregame_tracking()
+                self._pregame_advisor.reset_pick_session()
             if manual_now:
                 if not self._lcu.is_connected:
                     self._overlay.show_status(
@@ -199,7 +314,9 @@ class LiveCoachRunner:
                     )
             return
 
-        # Stage 1: Before locking in -> Role-Swap Analysis (PLANNING) & Hero Recommendation
+        self._in_champ_select = True
+
+        # Stage 1: Before locking in -> Role-Swap Analysis (PLANNING) & Proactive Hero Recommendation
         if not draft.my_pick_completed:
             fp = draft.pick_fingerprint()
             now = time.monotonic()
@@ -212,43 +329,42 @@ class LiveCoachRunner:
             initial_trigger = self._last_pick_fp == "" and (
                 draft.has_swap_analysis_context() or has_context
             )
+            locked_count = sum(
+                1 for s in draft.ally_slots if s.locked and s.champion
+            ) + sum(1 for s in draft.enemy_slots if s.locked and s.champion)
+            ban_count = len(set(draft.ally_bans + draft.enemy_bans))
+
+            pos_changed = bool(self._last_pick_pos and draft.my_position != self._last_pick_pos)
+            turn_started = draft.my_pick_in_progress and not self._last_pick_turn
+            bans_ready = ban_count >= 6 and self._last_ban_count < 6
+            picks_progressed = locked_count > self._last_locked_count
+            elapsed = now - self._last_pick_ts
+
             should_recommend = manual_now or (
                 fp != self._last_pick_fp
                 and (
                     initial_trigger
-                    or ((now - self._last_pick_ts) >= 8.0 and draft.my_pick_in_progress)
+                    or pos_changed
+                    or turn_started
+                    or (draft.my_pick_in_progress and elapsed >= 4.0)
+                    or (not draft.my_pick_in_progress and (picks_progressed or bans_ready) and elapsed >= 5.0)
                 )
             )
             if should_recommend:
-                self._last_pick_fp = fp
-                self._last_pick_ts = now
                 status_msg = (
                     "正在分析分路匹配、换位建议与 BP 预选推荐..."
                     if (initial_trigger and not draft.my_pick_in_progress)
                     else "正在结合当前 BP 阵容与队友画像推荐英雄..."
                 )
-                self._overlay.show_status(status_msg, duration_sec=12.0)
-                try:
-                    advice = self._pregame_advisor.recommend_champions(draft)
-                except AgyAuthError as exc:
-                    logger.error("%s", exc)
-                    self._overlay.show_status(str(exc), duration_sec=10.0)
-                    return
-                except Exception as exc:
-                    logger.exception("Pre-game hero recommendation failed: %s", exc)
-                    return
-
-                if advice.raw_error:
-                    logger.warning("Pre-game recommendation error: %s", advice.raw_error)
-                    if manual_now:
-                        self._overlay.show_status("BP 推荐超时或失败，可按 F8 重试", duration_sec=5.0)
-                    return
-
-                _log_champ_picks(advice)
-                self._archive.record_champ_pick(draft, advice)
-                if advice.recommendations:
-                    self._overlay.show_champ_picks(advice)
+                self._dispatch_pick_recommendation(draft, manual_now, status_msg)
             return
+
+        # Pick completed: stop any pending pick recommendations and close warm pick session
+        with self._pick_lock:
+            if self._pending_pick is not None:
+                self._pending_pick = None
+            self._pick_gen += 1
+        self._pregame_advisor.reset_pick_session()
 
         # Stage 2: Finalized (or locked + manual F8) -> Full Tactical Briefing
         if draft.is_finalized or manual_now:
@@ -320,12 +436,19 @@ class LiveCoachRunner:
                 else:
                     if self._cfg.pregame.enabled:
                         self._handle_pregame(manual_now=manual_now)
-                    self._stop_event.wait(self._cfg.pregame.poll_interval_sec)
+                    wait_sec = (
+                        min(1.0, self._cfg.pregame.poll_interval_sec)
+                        if self._in_champ_select
+                        else self._cfg.pregame.poll_interval_sec
+                    )
+                    self._stop_event.wait(wait_sec)
                 continue
 
             missed_polls = 0
             if not in_game:
                 in_game = True
+                self._reset_pregame_tracking()
+                self._pregame_advisor.reset_pick_session()
                 self._trigger.reset()
                 self._capturer.reset()
                 # Preserve pre-game tactical plan generated during Champ Select!
