@@ -324,6 +324,20 @@ class AgyPreGameAdvisor:
         self._pick_turns = 0
         self._pick_lock = threading.Lock()
 
+    def warm_pick_session(self) -> None:
+        """Pre-start the persistent BP pick session in the background to eliminate cold-start delay."""
+        with self._pick_lock:
+            if self._pick_proc.is_alive():
+                return
+            model = self._cfg.opening_model.strip() or self._cfg.model
+            try:
+                self._pick_proc.start(
+                    model=model,
+                    schema_path=self._cfg.champ_pick_schema_path,
+                )
+            except Exception as exc:
+                logger.debug("Pre-warm BP agy session skipped: %s", exc)
+
     def reset_pick_session(self) -> None:
         """Close the persistent BP pick session once Champ Select finishes or resets."""
         with self._pick_lock:
@@ -337,32 +351,28 @@ class AgyPreGameAdvisor:
         draft_json = json.dumps(draft.to_compact_dict(), ensure_ascii=False)
         if not is_first_turn:
             return (
-                "【最新BP更新】请结合最新已选/预选/禁用/分路与队友画像变化，立刻更新换位建议、队友画像提醒、"
-                "实时胜算评估（win_probability 0-100 整数、winrate_assessment 简短胜率情况；"
-                "评估权重重点向【中路、打野、AD位】倾斜，上辅权重较低，非极端情况不因上辅单一劣势建议秒退）、"
-                "秒退建议（dodge_advice：均衡标准，<40%强烈建议秒退，40-44%可考虑秒退，>=45%建议正常对局），"
-                "以及两组推荐：recommendations（2~3个熟练池英雄）和 unfamiliar_recommendations（3个不在 preferred_pool/mastery_pool 内但最切合当前阵容的英雄）。"
-                "严禁推荐已被禁用或已被选走的英雄，两组英雄不要重复，保持简短中文。\n"
+                "【最新BP更新】【限时5秒内极速返回】玩家正在 BP 倒计时，务必立刻直出简短 JSON，不要反复推敲，否则选人结束后才返回毫无意义。\n"
+                "请结合最新已选/预选/禁用/分路与队友画像变化，更新：换位建议、队友画像、实时胜算（win_probability 0-100，"
+                "权重向【中路、打野、AD位】倾斜，上辅权重低；winrate_assessment 简短胜率情况）、"
+                "秒退建议（dodge_advice：<40%强烈建议秒退，40-44%可考虑秒退，>=45%建议正常对局），"
+                "以及 recommendations（2~3个熟练池英雄）和 unfamiliar_recommendations（3个非熟练池但切合阵容的英雄）。"
+                "严禁推荐已禁用/已选英雄，两组勿重复，全部简短中文。\n"
                 f"【当前选人JSON】{draft_json}"
             )
         return (
-            "你是英雄联盟高分段 BP 教练。请根据当前选人阶段双方已选/预选/禁用英雄、玩家分路与常用英雄池，"
-            "以及可见队友的熟练度/近期分路胜率/补位标记（ally_profiles），给出换位建议、队友画像提醒、"
-            "实时胜算与胜率情况、是否建议秒退，并分别推荐两组英雄：\n"
-            "要求：\n"
-            "1. swap_suggestion（换位置分析）：结合 my_position、my_position_fit、my_is_autofilled、my_preferred_positions "
-            "以及 ally_profiles 中可见队友的主玩位置与官方补位标记，判断是否存在双赢换位或补位救火机会"
-            "（例如你分到副/补位且队友主玩该位置，或某队友被标记补位而你会他的位置）。若无需换位或路人匿名无法判断，简短写明“无需换位”或“仅可见己方/双排，暂无需换位”。\n"
-            "2. teammate_notes（队友画像）：提炼高熟练度绝活队友、补位预警、预选低熟练/练英雄提示；若均为匿名且无补位标记，可留空字符串。\n"
-            "3. 严禁对标记为“匿名路人”的队友编造战绩或熟练度，只能依据 JSON 中真实存在的字段判断。\n"
-            "4. win_probability（0-100 整数）、winrate_assessment（<=44字）与 dodge_advice（<=40字）：\n"
-            "   - 仅基于已获取到的双方阵容克制/伤害构成/开团保护结构 + 己方可见位置胜率/近期总胜率/熟练度/补位情况，给出客观预估胜率（未选完时基于当前已知半场信息估算）。\n"
-            "   - **位置评估权重**：重点向【中路、打野、AD位】三大核心节奏与输出位倾斜（这三路的对线克制、近期胜率、熟练度与是否补位对胜率影响最大）；上单与辅助位权重相对较低，除非出现极度失衡，否则尽量不因上辅单一劣势就拉低太多胜率或建议秒退。\n"
-            "   - 按均衡秒退标准给出 dodge_advice：win_probability < 40 输出“强烈建议秒退：<核心原因>”；40~44 输出“可考虑秒退：<核心原因>”；>= 45 输出“建议正常对局：<核心原因>”。\n"
-            "5. recommendations（熟练池优选，2~3 个）：优先从玩家的 preferred_pool / mastery_pool 中挑选契合当前分路与阵容的英雄；若池子为空或全被针对/禁用，再推荐版本万金油。\n"
-            "6. unfamiliar_recommendations（非熟练阵容契合，固定 3 个）：必须从 preferred_pool 和 mastery_pool **之外**挑选 3 个最切合当前分路与双方阵容（补足伤害类型 AP/AD、开团/前排/保护缺口、或克制敌方核心）的英雄，"
-            "帮助玩家突破常用池限制；严禁与 recommendations 重复。\n"
-            "7. 两组均严禁推荐已被禁用（bans）或已被双方选走的英雄；所有字段必须用简短中文，方便玩家在倒计时内一眼看完。\n"
+            "你是英雄联盟高分段 BP 教练。\n"
+            "【限时极速响应要求】玩家正在 BP 选人倒计时中（仅剩十余秒就会锁定），请务必在 5 秒内直接输出 JSON！"
+            "不要长篇思考或反复推敲，所有字段用极简中文短语，确保在选人结束前返回。\n"
+            "请根据双方已选/预选/禁用、玩家分路与英雄池、以及 ally_profiles 队友画像，输出：\n"
+            "1. swap_suggestion：结合分路匹配与 ally_profiles 主玩/补位标记判断是否换位；无换位机会或路人匿名简写“无需换位”。\n"
+            "2. teammate_notes：提炼绝活队友/补位预警/练英雄提示；全匿名无信号可留空字符串。\n"
+            "3. 严禁对“匿名路人”编造战绩或熟练度，只依据 JSON 真实字段。\n"
+            "4. win_probability（0-100整数）、winrate_assessment（<=44字）与 dodge_advice（<=40字）：\n"
+            "   - 权重重点向【中路、打野、AD位】倾斜，上辅权重较低，非极端情况不因上辅单一劣势建议秒退。\n"
+            "   - dodge_advice：<40输出“强烈建议秒退：<原因>”；40~44输出“可考虑秒退：<原因>”；>=45输出“建议正常对局：<原因>”。\n"
+            "5. recommendations（2~3个）：优先从 preferred_pool/mastery_pool 选契合阵容的英雄；池空或全被ban/选再给版本万金油。\n"
+            "6. unfamiliar_recommendations（固定3个）：从 preferred_pool 和 mastery_pool 之外选3个最切合当前阵容/克制关系的英雄，勿与 recommendations 重复。\n"
+            "7. 两组均严禁推荐已禁用（bans）或已选走的英雄。\n"
             f"【当前选人JSON】{draft_json}"
         )
 
@@ -455,8 +465,15 @@ class AgyPreGameAdvisor:
             if source_label == "选人定阵阶段"
             else "本阶段已进入正式对局（无法秒退），dodge_advice 请输出“已开局正常对局：<核心翻盘/扩大优势点>”。"
         )
+        urgency_note = (
+            "【限时极速响应要求】选人已定阵、即将进入加载倒计时，请务必在数秒内直接输出精炼 JSON，不要长篇思考，确保秒退窗口结束前返回。\n"
+            if source_label == "选人定阵阶段"
+            else ""
+        )
         prompt = (
-            f"你是王者段位英雄联盟战术教练。现在处于【{source_label}】，请基于双方 10 人完整阵容"
+            f"你是王者段位英雄联盟战术教练。现在处于【{source_label}】，"
+            f"{urgency_note}"
+            "请基于双方 10 人完整阵容"
             "（若 JSON 中附带了 ally_profiles 或 player_profiles 双方熟练度/近期位置胜率/补位画像，请一并结合），"
             "为玩家生成胜算评估与一份结构化、可直接照做的本局战术简报：\n"
             "1. win_probability（0-100 整数）：综合 10 人阵容克制、团战协同与可见玩家胜率/熟练度/补位标记，客观估算己方本局胜率；"

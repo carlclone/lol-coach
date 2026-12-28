@@ -316,12 +316,19 @@ class LiveCoachRunner:
         draft = self._lcu.fetch_champ_select()
         if draft is None:
             phase = self._lcu.get_gameflow_phase()
-            if phase in {"None", "Lobby", "Matchmaking", "ReadyCheck"}:
+            if phase in {"None", "Lobby", "Matchmaking"}:
                 if self._last_plan_fp:
                     self._overlay.clear_pregame_plan()
                 self._archive.finish_pregame_only(end_reason=f"phase:{phase}")
                 self._reset_pregame_tracking()
                 self._pregame_advisor.reset_pick_session()
+            elif phase == "ReadyCheck":
+                self._reset_pregame_tracking()
+                threading.Thread(
+                    target=self._pregame_advisor.warm_pick_session,
+                    daemon=True,
+                    name="bp-warm",
+                ).start()
             if manual_now:
                 if not self._lcu.is_connected:
                     self._overlay.show_status(
