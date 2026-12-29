@@ -1198,6 +1198,12 @@ class AgyVisionSession:
                 "4. 【字数控制】next_minute_action <= 34字；missing_prediction <= 46字（主次分明：打野、中路优先）；reason <= 36字；next_objective <= 10字。\n"
                 "5. 若敌方打野/中路动向与上次无明显变化且1分钟后节奏平稳（非手动触发），可设 should_notify=false；若存在 Gank/抓边/蹲草风险或关键资源提前布局窗口，设 should_notify=true 且 urgency='high'。"
             )
+            lines.append(
+                _build_vision_docs_guidance(
+                    self._cwd,
+                    timeout_sec=self._cfg.vision_timeout_sec,
+                )
+            )
             if self._pregame_plan is not None and self._pregame_plan.role_identity:
                 p = self._pregame_plan
                 win_part = f" | 制胜:{p.win_condition}" if p.win_condition else ""
@@ -1220,6 +1226,35 @@ class AgyVisionSession:
         )
         lines.append(f"【实时战况JSON】{compact_json}")
         return "\n".join(lines)
+
+
+def _build_vision_docs_guidance(cwd: Path, *, timeout_sec: float) -> str:
+    """Build distilled Coach Curtis docs principles + on-demand file index for async vision."""
+    docs_dir = cwd / "docs"
+    docs_root = str(docs_dir.resolve()) if docs_dir.is_dir() else "docs"
+    return (
+        "【Coach Curtis 战术知识库（docs 核心决策法则 + 按需深读索引）】\n"
+        "分析未来 1 分钟宏观行动与打野/中路动向时，优先遵循以下核心法则：\n"
+        "- 回城与 Tempo：小龙/资源刷新前 40~50 秒提前清线并全队同步回城（宁买散件准时到场，不贪大件或无意义边线塔）；"
+        "注意下波是否为炮车波，炮车出门前硬推前一波回城可白赚 Tempo；回城位置宁远勿近，残血被卡线可叫打野帮推。\n"
+        "- 兵线与防 Gank：慢推囤大波兵进塔是长手/劣势回城安全窗口，但出塔前必先做一侧河道眼防抓；"
+        "反弹线回推时先插眼再控线/长换血；饰品眼不空转2层，真眼插在优势侧或下一波资源侧，20分钟后法师换蓝眼。\n"
+        "- 打野追踪与游走：结合时间节点（2:30~3:00首轮河道、4:00~5:00第二轮复刷F6/石甲虫）与露头Buff/移动方向/补刀（1组野=4CS）预判敌方打野；"
+        "己方打野残血/回城时不打重度换血；优先围绕己方打野和优势路游走，对手亏线强游时立刻预警并速推塔刀/拿镀层或同步回城。\n"
+        "- 中期分带与抱团：中期抢中线权（先推中线者先占河道视野）；有TP去远端边线并提前TP参团；"
+        "逆风/缺视野/敌方强开多时少带深线、抱团守中一塔，体面输线（保健康血量、不送人头和塔、不与AD抢中线经验、转刷安全野区）；"
+        "按阵容发力期决定放慢（保血量、让前两龙稳发育）或加速（重度换血破回城节奏、夺先锋撞中一塔）。\n"
+        f"- 文档目录（{docs_root}）：\n"
+        "  mid-lane-fundamentals/：ep01-trading.md(换血五层级), ep02-warding.md(插眼17条实战), "
+        "ep03-wave-management.md(慢推/控线/反弹线), ep04-roaming.md(游走8要素与时间差), "
+        "ep05-jungle-tracking.md(打野路线/3:15河蟹/4CS公式), ep06-tempo.md(Tempo与白丢节奏5误区), "
+        "ep07-game-plans-and-win-conditions.md(动态胜利条件与体面输线)\n"
+        "  solo-queue-concepts/：ep01-recall-timings.md(回城时机与Tempo Base), "
+        "ep02-skirmishing-and-team-fighting.md(小规模团与团战4大失误), "
+        "ep03-mid-game-farming-and-side-laning.md(中期发育/带线vs抱团6因素), "
+        "ep04-game-pace.md(放慢与加速对局节奏)\n"
+        f"  如需针对当前特定场景核对更细案例，可用 read_file 按需读取最相关的 1 篇（注意总耗时须控制在 {timeout_sec:.0f}s 超时以内）。"
+    )
 
 
 def _build_behind_mindset_hint(snapshot: GameSnapshot, *, is_death: bool = False) -> str:

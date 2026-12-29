@@ -2000,6 +2000,9 @@ def test_vision_session_prompt_and_structured_output(tmp_path: Path) -> None:
     assert "read_file" in sent_prompt
     assert str(screen_file.resolve()) in sent_prompt
     assert "一分钟后" in sent_prompt
+    assert "Coach Curtis 战术知识库" in sent_prompt
+    assert "ep01-recall-timings.md" in sent_prompt
+    assert "ep05-jungle-tracking.md" in sent_prompt
     assert "敌方打野=" in sent_prompt
     assert "敌方中路=" in sent_prompt
     assert res.should_notify is True
