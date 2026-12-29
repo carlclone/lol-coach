@@ -243,6 +243,8 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
     assert "身份定位：中期节奏发动机与侧翼抓单核心" in prompt
     assert "局前制胜条件：中野辅抓单滚雪球控小龙，掐断发条+金克丝拉扯团战" in prompt
     assert "实时制胜条件 (win_condition)" in prompt
+    assert "Coach Curtis 战术核心法则" in prompt
+    assert "同步回城" in prompt
     assert "技能核心：W加速拉扯接R贴脸保E命中，始终留一段R防盲僧踢回" in prompt
     assert "团战打法：等前排吃发条大招后再R进场盯金克丝，防盲僧踢回" in prompt
     assert "双方近期单双排画像" in prompt
@@ -2000,7 +2002,7 @@ def test_vision_session_prompt_and_structured_output(tmp_path: Path) -> None:
     assert "read_file" in sent_prompt
     assert str(screen_file.resolve()) in sent_prompt
     assert "一分钟后" in sent_prompt
-    assert "Coach Curtis 战术知识库" in sent_prompt
+    assert "Coach Curtis 战术核心法则" in sent_prompt
     assert "ep01-recall-timings.md" in sent_prompt
     assert "ep05-jungle-tracking.md" in sent_prompt
     assert "敌方打野=" in sent_prompt
