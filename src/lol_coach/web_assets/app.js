@@ -751,6 +751,7 @@
     const cells = [
       { label: "胜算与胜率", color: wrColor, text: wrText },
       { label: "秒退建议", color: dodgeColor, text: plan.dodge_advice },
+      { label: "制胜条件", color: "#2dd4bf", text: plan.win_condition },
       { label: "技能核心用法", color: "#c084fc", text: plan.skill_tips },
       { label: "前期 (0-14m)", color: "#38bdf8", text: plan.early_game },
       { label: "中期 (14-25m)", color: "#34d399", text: plan.mid_game },
@@ -974,6 +975,13 @@
               )}</div>`
             : "";
 
+        const winCondHtml =
+          !hasErr && dec.win_condition
+            ? `<div class="analysis-reason" style="color:#2dd4bf;font-weight:600">制胜条件：${esc(
+                dec.win_condition
+              )}</div>`
+            : "";
+
         const reasonHtml = !hasErr && dec.reason
           ? `<div class="analysis-reason">${isVision ? "画面依据" : "依据"}：${esc(dec.reason)}</div>`
           : "";
@@ -1006,6 +1014,7 @@
               <div class="analysis-head">${badges}</div>
               ${directionHtml}
               ${missingHtml}
+              ${winCondHtml}
               ${reasonHtml}
               <div class="analysis-meta">
                 ${metaParts.map((p) => `<span>${esc(p)}</span>`).join("")}

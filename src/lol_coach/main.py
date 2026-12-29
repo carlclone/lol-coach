@@ -159,10 +159,12 @@ def _log_pregame_plan(plan: PreGamePlan, champion: str) -> None:
         prob_str = f"{plan.win_probability}% · " if plan.win_probability is not None else ""
         wr_line = f"  胜算评估: {prob_str}{plan.winrate_assessment}\n"
     dodge_line = f"  秒退建议: {plan.dodge_advice}\n" if plan.dodge_advice else ""
+    win_cond_line = f"  制胜条件: {plan.win_condition}\n" if plan.win_condition else ""
     logger.info(
         "[局前战术简报 %s %.1fs]\n"
         "%s%s"
         "  身份定位: %s\n"
+        "%s"
         "  技能核心: %s\n"
         "  前期(0-14m): %s\n"
         "  中期(14-25m): %s\n"
@@ -173,6 +175,7 @@ def _log_pregame_plan(plan: PreGamePlan, champion: str) -> None:
         wr_line,
         dodge_line,
         plan.role_identity,
+        win_cond_line,
         plan.skill_tips,
         plan.early_game,
         plan.mid_game,
@@ -951,7 +954,7 @@ class LiveCoachRunner:
                     continue
 
                 logger.info(
-                    "[%s] Decision (notify=%s, urgency=%s, %.1fs): [%s] %s | %s",
+                    "[%s] Decision (notify=%s, urgency=%s, %.1fs): [%s] %s | %s%s",
                     game_time_str,
                     coach_decision.should_notify,
                     coach_decision.urgency,
@@ -959,6 +962,7 @@ class LiveCoachRunner:
                     coach_decision.next_objective,
                     coach_decision.direction,
                     coach_decision.reason,
+                    f" | 制胜:{coach_decision.win_condition}" if coach_decision.win_condition else "",
                 )
                 if coach_decision.should_notify and coach_decision.direction:
                     self._session.mark_notified(coach_decision.direction)
@@ -1336,6 +1340,7 @@ def _cmd_preview_overlay(cfg: AppConfig, seconds: float) -> int:
         overlay.show_pregame_plan(
             PreGamePlan(
                 role_identity="中期节奏发动机与二次抓单手（配合泰坦/佛耶戈控图）",
+                win_condition="中野辅抓单滚雪球控小龙，掐断发条+金克丝拉扯团战",
                 win_probability=52,
                 winrate_assessment="中野联动抓单强，团战容错高于敌方无位移双C",
                 dodge_advice="建议正常对局：中辅联动抓单优势明显",
@@ -1359,6 +1364,7 @@ def _cmd_preview_overlay(cfg: AppConfig, seconds: float) -> int:
                 direction="先推中线再靠上河道，配合打野抢第一波巢虫",
                 reason="发条刚回家补给，中路有线权且敌方打野在下路露头",
                 next_objective="巢虫 0:35",
+                win_condition="抢中线权联动佛耶戈控巢虫滚雪球",
                 duration_sec=1.9,
             ),
             "05:25",
@@ -1372,6 +1378,7 @@ def _cmd_preview_overlay(cfg: AppConfig, seconds: float) -> int:
                 direction="中线推完立刻抢小龙河道视野，别去上路",
                 reason="小龙40秒刷新，敌方打野上路露头且敌辅助阵亡",
                 next_objective="小龙 0:40",
+                win_condition="控小龙听牌团战先手秒金克丝",
                 duration_sec=2.1,
             ),
             "12:20",
@@ -1455,6 +1462,7 @@ def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: b
         else:
             plan = PreGamePlan(
                 role_identity="中期节奏发动机与侧翼抓单核心（配合佛耶戈+泰坦联动）",
+                win_condition="中野辅抓单滚雪球控小龙，掐断发条+金克丝拉扯团战",
                 win_probability=51,
                 winrate_assessment="我方前排控制足，阿狸+泰坦抓单容错高于敌方双C",
                 dodge_advice="建议正常对局：阵容均衡且己方开团抓单链路清晰",
@@ -1472,6 +1480,8 @@ def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: b
         if plan.dodge_advice:
             print(f"秒退建议：{plan.dodge_advice}")
         print(f"身份定位：{plan.role_identity}")
+        if plan.win_condition:
+            print(f"制胜条件：{plan.win_condition}")
         if plan.skill_tips:
             print(f"技能核心：{plan.skill_tips}")
         print(f"前期(0-14m)：{plan.early_game}")
@@ -1534,6 +1544,7 @@ def _cmd_mock(cfg: AppConfig, use_agy: bool, show_overlay: bool) -> int:
             direction="推完中线立刻抢小龙河道视野，准备控龙",
             reason="小龙40秒刷新，敌打野在上路露头且敌辅助阵亡",
             next_objective="小龙 0:40",
+            win_condition="控小龙听牌团战先手秒金克丝",
             duration_sec=0.0,
         )
         print("（离线模式未调用真实 agy；加 `--use-agy` 可通过 127.0.0.1:7890 代理端到端实测本地 agy CLI）")
@@ -1541,6 +1552,7 @@ def _cmd_mock(cfg: AppConfig, use_agy: bool, show_overlay: bool) -> int:
     print(
         f"决策输出 => notify={decision.should_notify}, urgency={decision.urgency}, "
         f"tag=[{decision.next_objective}], direction={decision.direction} | reason={decision.reason}"
+        + (f" | win_condition={decision.win_condition}" if decision.win_condition else "")
     )
 
     if show_overlay and decision.direction:

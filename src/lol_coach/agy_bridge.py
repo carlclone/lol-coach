@@ -28,6 +28,7 @@ class CoachDecision:
     direction: str
     reason: str
     next_objective: str
+    win_condition: str = ""
     duration_sec: float = 0.0
     raw_error: str = ""
 
@@ -72,6 +73,7 @@ class PreGamePlan:
     late_game: str
     teamfight_plan: str
     compact_memory: str
+    win_condition: str = ""
     skill_tips: str = ""
     win_probability: int | None = None
     winrate_assessment: str = ""
@@ -583,12 +585,13 @@ class AgyPreGameAdvisor:
             "2. winrate_assessment（<=44字）：简明总结本局胜算与胜率情况（优先点明中野AD核心位的对位胜率、中野2v2强弱、近10场排位状态或风险点）。\n"
             f"3. dodge_advice（<=40字）：{dodge_rule}\n"
             "4. role_identity：明确玩家在这套 10 人阵容里的核心身份定位（如主C/副C/开团先手/边线单带/保排反手）。\n"
-            "5. skill_tips：本英雄最核心的技能用法提示（Q/W/E/R/被动核心连招、机制细节，以及针对敌方阵容必须捏住的关键技能）。\n"
-            "6. early_game（0-14分钟）：对线权、兵线处理、敌方打野开野/露头节奏提防、巢虫/第一条小龙联动思路（只强调自身可控决策，不依赖队友发挥）。\n"
-            "7. mid_game（14-25分钟）：转线归属（中路/边路）、控视野与二三条小龙/先锋节奏，落后时如何稳住不“努力过度”。\n"
-            "8. late_game（25分钟后）：大龙/远古龙博弈与最终赢游戏条件。\n"
-            "9. teamfight_plan：团战站位、进场时机、优先集火或保护对象、最需防备的敌方关键技能。\n"
-            "10. compact_memory：压缩成 1~2 句话供局中实时 AI 继承记忆。\n"
+            "5. win_condition（<=44字）：深入思考并提炼本局双方 5v5 的核心制胜条件（我方靠什么体系/发力期/资源或团战赢下比赛，以及必须掐断敌方的什么赢法）。\n"
+            "6. skill_tips：本英雄最核心的技能用法提示（Q/W/E/R/被动核心连招、机制细节，以及针对敌方阵容必须捏住的关键技能）。\n"
+            "7. early_game（0-14分钟）：对线权、兵线处理、敌方打野开野/露头节奏提防、巢虫/第一条小龙联动思路（只强调自身可控决策，不依赖队友发挥）。\n"
+            "8. mid_game（14-25分钟）：转线归属（中路/边路）、控视野与二三条小龙/先锋节奏，落后时如何稳住不“努力过度”。\n"
+            "9. late_game（25分钟后）：大龙/远古龙博弈与最终赢游戏条件。\n"
+            "10. teamfight_plan：团战站位、进场时机、优先集火或保护对象、最需防备的敌方关键技能。\n"
+            "11. compact_memory：压缩成 1~2 句话（含核心制胜条件）供局中实时 AI 继承记忆。\n"
             f"所有内容必须紧扣具体英雄互动，极度精炼、不说套话；绝不编造匿名或缺失玩家的数据。{goals_block}\n"
             f"【双方阵容JSON】{lineup_json}"
         )
@@ -613,6 +616,7 @@ class AgyPreGameAdvisor:
 
         return PreGamePlan(
             role_identity=str(data.get("role_identity", "")).strip(),
+            win_condition=str(data.get("win_condition", "")).strip(),
             skill_tips=str(data.get("skill_tips", "")).strip(),
             win_probability=_parse_win_probability(data.get("win_probability")),
             winrate_assessment=str(data.get("winrate_assessment", "")).strip(),
@@ -832,6 +836,7 @@ class AgyCoachSession:
                 direction=str(data.get("direction", "")).strip(),
                 reason=str(data.get("reason", "")).strip(),
                 next_objective=str(data.get("next_objective", "")).strip(),
+                win_condition=str(data.get("win_condition", "")).strip(),
                 duration_sec=elapsed,
             )
 
@@ -865,9 +870,10 @@ class AgyCoachSession:
                 "2. 【纯数据极速直出】严禁调用任何工具，仅基于实时战况 JSON（时间/双方等级与成装/血蓝/金币/复活倒计时/资源刷新倒计时/近期击杀与推塔事件）与既定战术做判断。\n"
                 "3. direction <= 28 个中文字符，直接给出清晰可执行动作（例如：推完中线立刻回城补装，提前占小龙河道视野）。\n"
                 "4. reason <= 30 个中文字符，点明核心依据（资源倒计时/装备差/等级差/金币与血蓝/阵亡人数差）。\n"
-                "5. 若局势平稳、大方向与上条一致且非手动询问，设 should_notify=false。\n"
-                "6. 严禁编造战况数据里没有的信息（不要臆测未提供的小地图站位，聚焦数据可见的节奏与资源时间窗）。\n"
-                "7. 【Curtis 玩家心态与决策原则】始终聚焦自身可控因素；强调利用敌方打野露头时机做激进决策、未露头时稳健控线做视野；"
+                "5. 【实时制胜条件 (win_condition)】每次决策先思考当前局势下双方真正的赢法（谁肥谁能C、该打正面5v5/抓单/控龙魂/41分推，还是避战保大核翻盘），并在 win_condition 输出（<= 26 个中文字符），让 direction 严格服务于当前制胜条件。\n"
+                "6. 若局势平稳、大方向与上条一致且非手动询问，设 should_notify=false。\n"
+                "7. 严禁编造战况数据里没有的信息（不要臆测未提供的小地图站位，聚焦数据可见的节奏与资源时间窗）。\n"
+                "8. 【Curtis 玩家心态与决策原则】始终聚焦自身可控因素；强调利用敌方打野露头时机做激进决策、未露头时稳健控线做视野；"
                 "当个人阵亡较多或团队落后时，严禁“努力过度”（强行 1vN 或高风险开团），优先减少失误、吃安全线让发育好的队友（尤其是会玩的打野）带动比赛，不轻言投降。"
             )
             if self._learning_goals:
@@ -880,6 +886,8 @@ class AgyCoachSession:
                     "【本局局前既定战术】",
                     f"- 身份定位：{p.role_identity}",
                 ]
+                if p.win_condition:
+                    plan_lines.append(f"- 局前制胜条件：{p.win_condition}")
                 if p.skill_tips:
                     plan_lines.append(f"- 技能核心：{p.skill_tips}")
                 plan_lines.extend(
@@ -1192,8 +1200,9 @@ class AgyVisionSession:
             )
             if self._pregame_plan is not None and self._pregame_plan.role_identity:
                 p = self._pregame_plan
+                win_part = f" | 制胜:{p.win_condition}" if p.win_condition else ""
                 lines.append(
-                    f"【本局既定战术摘要】定位:{p.role_identity} | 记忆:{p.compact_memory or p.teamfight_plan}"
+                    f"【本局既定战术摘要】定位:{p.role_identity}{win_part} | 记忆:{p.compact_memory or p.teamfight_plan}"
                 )
             if self._last_summary:
                 lines.append(f"【上一轮视野预判】{self._last_summary}")
@@ -1297,6 +1306,7 @@ def _parse_json_fallback(text: str) -> dict[str, Any]:
         "direction": cleaned[:24],
         "reason": "",
         "next_objective": "",
+        "win_condition": "",
     }
 
 

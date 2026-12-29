@@ -199,6 +199,7 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
 
     fake_plan_json = {
         "role_identity": "中期节奏发动机与侧翼抓单核心",
+        "win_condition": "中野辅抓单滚雪球控小龙，掐断发条+金克丝拉扯团战",
         "win_probability": 52,
         "winrate_assessment": "我方开团抓单链路完整，团战容错高于敌方双C",
         "dodge_advice": "建议正常对局：中辅联动抓单优势明显",
@@ -212,6 +213,7 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
     with patch("lol_coach.agy_bridge._run_oneshot_json", return_value=(fake_plan_json, 2.0, "")):
         plan = advisor.generate_plan_from_draft(_sample_mock_champ_select(finalized=True))
     assert plan.role_identity == "中期节奏发动机与侧翼抓单核心"
+    assert plan.win_condition == "中野辅抓单滚雪球控小龙，掐断发条+金克丝拉扯团战"
     assert plan.win_probability == 52
     assert "开团抓单" in plan.winrate_assessment
     assert "建议正常对局" in plan.dodge_advice
@@ -239,6 +241,8 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
         is_manual=False,
     )
     assert "身份定位：中期节奏发动机与侧翼抓单核心" in prompt
+    assert "局前制胜条件：中野辅抓单滚雪球控小龙，掐断发条+金克丝拉扯团战" in prompt
+    assert "实时制胜条件 (win_condition)" in prompt
     assert "技能核心：W加速拉扯接R贴脸保E命中，始终留一段R防盲僧踢回" in prompt
     assert "团战打法：等前排吃发条大招后再R进场盯金克丝，防盲僧踢回" in prompt
     assert "双方近期单双排画像" in prompt
@@ -443,6 +447,7 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
     draft_final = _sample_mock_champ_select(finalized=True)
     plan = PreGamePlan(
         role_identity="中期节奏发动机与侧翼抓单核心",
+        win_condition="中野辅抓单滚雪球控小龙，掐断发条+金克丝拉扯团战",
         win_probability=52,
         winrate_assessment="开团抓单点多，中期节奏主动权高于敌方",
         dodge_advice="建议正常对局：抓单容错高",
@@ -480,6 +485,7 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
             direction="推完中线立刻抢小龙河道视野",
             reason="敌打野上路露头且敌辅助阵亡",
             next_objective="小龙 0:40",
+            win_condition="控小龙听牌团战先手秒金克丝",
             duration_sec=2.1,
         ),
         screen_path=src_frame,
@@ -541,6 +547,8 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
     assert data["game"]["duration_text"] == "30:20"
     assert len(data["draft"]["pick_recommendations"]) == 1
     assert data["pregame_plan"]["role_identity"] == "中期节奏发动机与侧翼抓单核心"
+    assert data["pregame_plan"]["win_condition"] == "中野辅抓单滚雪球控小龙，掐断发条+金克丝拉扯团战"
+    assert data["analyses"][0]["decision"]["win_condition"] == "控小龙听牌团战先手秒金克丝"
     assert data["final_summary"]["me"]["champion"] == "Ahri"
     assert data["stats"]["total_analyses"] == 3
     assert data["stats"]["notified_count"] == 1
@@ -557,6 +565,8 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
     assert "胜算评估" in md
     assert "秒退建议" in md
     assert "换位建议" in md
+    assert "制胜条件" in md
+    assert "控小龙听牌团战先手秒金克丝" in md
     assert "双方近期单双排画像" in md
     assert "## 局前战术简报" in md
     assert "推完中线立刻抢小龙河道视野" in md

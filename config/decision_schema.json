@@ -21,7 +21,11 @@
     "next_objective": {
       "type": "string",
       "description": "Short tag for the current focus or upcoming objective timer, e.g. 小龙 0:50 or 推中回城."
+    },
+    "win_condition": {
+      "type": "string",
+      "description": "Current dynamic win condition given live game state (who carries, how to win fights/objectives/split) in Simplified Chinese, max 26 characters."
     }
   },
-  "required": ["should_notify", "urgency", "direction", "reason", "next_objective"]
+  "required": ["should_notify", "urgency", "direction", "reason", "next_objective", "win_condition"]
 }

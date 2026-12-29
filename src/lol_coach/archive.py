@@ -317,6 +317,8 @@ def render_match_markdown(record: dict[str, Any]) -> str:
         )
         lines.append("")
         lines.append(f"- **身份定位**：{plan.get('role_identity', '')}")
+        if plan.get("win_condition"):
+            lines.append(f"- **制胜条件**：{plan['win_condition']}")
         plan_prob = plan.get("win_probability")
         plan_assess = plan.get("winrate_assessment", "")
         if plan_prob is not None or plan_assess:
@@ -401,6 +403,8 @@ def render_match_markdown(record: dict[str, Any]) -> str:
                 else:
                     if dec.get("direction"):
                         lines.append(f"- **建议方向**：{dec['direction']}")
+                    if dec.get("win_condition"):
+                        lines.append(f"- **制胜条件**：{dec['win_condition']}")
                     if dec.get("reason"):
                         lines.append(f"- **判断依据**：{dec['reason']}")
 
@@ -759,6 +763,7 @@ class MatchArchiveManager:
                 "source": source,
                 "champion": resolved_champ,
                 "role_identity": plan.role_identity,
+                "win_condition": plan.win_condition,
                 "win_probability": plan.win_probability,
                 "winrate_assessment": plan.winrate_assessment,
                 "dodge_advice": plan.dodge_advice,
@@ -906,6 +911,7 @@ class MatchArchiveManager:
                         "urgency": decision.urgency,
                         "next_objective": decision.next_objective,
                         "direction": decision.direction,
+                        "win_condition": decision.win_condition,
                         "reason": decision.reason,
                         "duration_sec": round(decision.duration_sec, 2),
                         "raw_error": decision.raw_error,

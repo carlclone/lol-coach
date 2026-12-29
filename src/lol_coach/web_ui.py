@@ -264,6 +264,7 @@ def create_demo_match_archive(cfg: AppConfig) -> str:
     mgr.record_pregame_plan(
         PreGamePlan(
             role_identity="中期节奏发动机与侧翼抓单核心（配合泰坦/佛耶戈控图）",
+            win_condition="中野辅抓单滚雪球控小龙，掐断发条+金克丝拉扯团战",
             win_probability=52,
             winrate_assessment="我方开团抓单点多，中期节奏主动权高于敌方",
             dodge_advice="建议正常对局：双C输出环境较好，抓单容错高",
@@ -303,6 +304,7 @@ def create_demo_match_archive(cfg: AppConfig) -> str:
                 direction="先推中线再靠上河道，配合佛耶戈抢第一波巢虫",
                 reason="发条刚回家补泪滴，中路有线权且敌方打野在下路露头",
                 next_objective="巢虫 0:35",
+                win_condition="抢中线权联动佛耶戈控巢虫滚雪球",
                 duration_sec=1.9,
             ),
             screen_path=f1,
@@ -325,6 +327,7 @@ def create_demo_match_archive(cfg: AppConfig) -> str:
                 direction="中线推完立刻抢小龙河道视野，别去上路补线",
                 reason="小龙40秒刷新，敌方盲僧上路露头且锤石刚阵亡19秒",
                 next_objective="小龙 0:40",
+                win_condition="控小龙听牌团战先手秒金克丝",
                 duration_sec=2.3,
             ),
             screen_path=f2,

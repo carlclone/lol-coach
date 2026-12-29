@@ -5,6 +5,10 @@
       "type": "string",
       "description": "Your core identity/role in this specific 10-champion matchup in Simplified Chinese, <= 34 chars."
     },
+    "win_condition": {
+      "type": "string",
+      "description": "Core 5v5 win condition (how our comp wins and how to deny enemy's win condition) in Simplified Chinese, <= 44 chars."
+    },
     "win_probability": {
       "type": "integer",
       "minimum": 0,
@@ -46,6 +50,7 @@
   },
   "required": [
     "role_identity",
+    "win_condition",
     "win_probability",
     "winrate_assessment",
     "dodge_advice",

@@ -47,6 +47,7 @@ class _HistoryEntry:
     reason: str
     kind: str = "macro"  # "macro" | "vision"
     missing_prediction: str = ""
+    win_condition: str = ""
 
 
 @dataclass(slots=True)
@@ -473,6 +474,7 @@ class ClickThroughOverlay:
             direction=decision.direction,
             reason=decision.reason,
             kind="macro",
+            win_condition=decision.win_condition,
         )
         self._decision_history.insert(0, entry)
         max_items = max(1, int(self._cfg.history_max_items))
@@ -591,7 +593,10 @@ class ClickThroughOverlay:
         self._detail_frame.pack(fill="x", anchor="w", pady=(5, 2))
 
     def _render_decision(self, decision: CoachDecision, game_time: str, duration_sec: float) -> None:
-        self._clear_details()
+        if decision.win_condition:
+            self._set_detail_rows([("制胜条件", "#2DD4BF", decision.win_condition)])
+        else:
+            self._clear_details()
         accent_hex, badge_bg, badge_fg = URGENCY_COLORS.get(
             decision.urgency, URGENCY_COLORS["medium"]
         )
@@ -733,6 +738,7 @@ class ClickThroughOverlay:
             plan_rows.append(("秒退建议", _dodge_color(plan.dodge_advice, plan.win_probability), plan.dodge_advice))
         plan_rows.extend(
             [
+                ("制胜条件", "#2DD4BF", plan.win_condition),
                 ("技能核心", "#C084FC", plan.skill_tips),
                 ("前期 0-14m", "#38BDF8", plan.early_game),
                 ("中期 14-25m", "#34D399", plan.mid_game),
@@ -813,6 +819,7 @@ class ClickThroughOverlay:
                 wr_text = _format_winrate_row(plan.win_probability, plan.winrate_assessment)
                 for tag, tag_fg, body in (
                     ("胜算评估", _winrate_color(plan.win_probability), wr_text),
+                    ("制胜条件", "#2DD4BF", plan.win_condition),
                     ("技能核心", "#C084FC", plan.skill_tips),
                     ("前期 0-14m", "#38BDF8", plan.early_game),
                     ("中期 14-25m", "#34D399", plan.mid_game),
@@ -926,6 +933,17 @@ class ClickThroughOverlay:
                             text=f"敌方去向：{item.missing_prediction}",
                             bg=item_bg,
                             fg="#FBBF24" if item.urgency != "high" else "#FB7185",
+                            font=(self._cfg.font_family, 8, "bold"),
+                            anchor="w",
+                            justify="left",
+                            wraplength=hist_wrap,
+                        ).pack(fill="x", anchor="w", pady=(1, 0))
+                    if item.win_condition:
+                        tk.Label(
+                            body_col,
+                            text=f"制胜：{item.win_condition}",
+                            bg=item_bg,
+                            fg="#2DD4BF",
                             font=(self._cfg.font_family, 8, "bold"),
                             anchor="w",
                             justify="left",
