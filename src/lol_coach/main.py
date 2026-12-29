@@ -77,7 +77,7 @@ def _check_decision_staleness(
     trigger_reason: str,
     *,
     is_manual: bool = False,
-    max_auto_latency_sec: float = 20.0,
+    max_auto_latency_sec: float = 12.0,
 ) -> str:
     """Return a non-empty reason if an in-game decision has gone stale before display."""
     if after_snap is not None and after_snap.game_ended:
@@ -612,7 +612,7 @@ class LiveCoachRunner:
                         logger.warning("Fallback opening briefing failed: %s", exc)
 
                 if decision_trigger.is_manual and self._cfg.overlay.show_manual_thinking:
-                    self._overlay.show_status("正在分析未来 1 分钟宏观节奏...", duration_sec=6.0)
+                    self._overlay.show_status("正在分析下一步宏观节奏...", duration_sec=6.0)
 
                 # Capture full-screen frame for post-match review archive (in-game AI uses fast data-only mode)
                 screen_path = self._capturer.capture_for_analysis(

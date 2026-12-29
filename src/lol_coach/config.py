@@ -79,7 +79,7 @@ class TriggerConfig:
     poll_interval_sec: float = 1.0
     min_cooldown_sec: float = 25.0
     periodic_fallback_sec: float = 60.0
-    objective_lead_sec: int = 80
+    objective_lead_sec: int = 55
     hotkey: str = "f8"
     plan_hotkey: str = "f7"
     first_dragon_sec: int = 300

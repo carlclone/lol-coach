@@ -64,7 +64,7 @@ def test_load_default_config_for_1680x1050_and_proxy() -> None:
     assert cfg.overlay.history_max_items == 8
     assert cfg.overlay.plan_button_enabled is True
     assert cfg.trigger.plan_hotkey == "f7"
-    assert cfg.trigger.objective_lead_sec == 80
+    assert cfg.trigger.objective_lead_sec == 55
     assert cfg.agy.model == "gemini-4-hydrogen-low"
     assert cfg.agy.timeout_sec == 25.0
     assert cfg.agy.max_turns_per_session == 8
@@ -1512,7 +1512,7 @@ def test_matchup_stats_provider_and_prompt_injection(tmp_path: Path) -> None:
         assert "丽桑卓 52.8%" in sent_prompt
 
 
-def test_ingame_prompt_is_data_only_and_next_minute_focused(tmp_path: Path) -> None:
+def test_ingame_prompt_is_data_only_and_next_step_focused(tmp_path: Path) -> None:
     cfg = AgyConfig(model="gemini-4-hydrogen-low", frames_dir=tmp_path / "frames")
     session = AgyCoachSession(cfg, cwd=tmp_path)
     snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
@@ -1520,26 +1520,26 @@ def test_ingame_prompt_is_data_only_and_next_minute_focused(tmp_path: Path) -> N
 
     prompt = session._build_prompt(
         snapshot=snap,
-        trigger_reason="小龙还有约75秒刷新，提前规划未来1分钟兵线、回城与视野布局",
+        trigger_reason="小龙还有约50秒刷新，提前布局兵线、回城与视野",
         screen_path=screen_file,
         is_opening=False,
         is_manual=False,
     )
-    assert "未来约 1 分钟" in prompt
+    assert "未来 20~45 秒" in prompt
     assert "禁止调用任何工具" in prompt
     assert "read_file(medium" not in prompt
     assert str(screen_file.resolve()) not in prompt
 
 
-def test_trigger_skips_instant_teamfight_burst_and_uses_80s_objective_lead() -> None:
-    cfg = TriggerConfig(min_cooldown_sec=25.0, periodic_fallback_sec=60.0, objective_lead_sec=80)
+def test_trigger_teamfight_conversion_and_55s_objective_lead() -> None:
+    cfg = TriggerConfig(min_cooldown_sec=25.0, periodic_fallback_sec=60.0, objective_lead_sec=55)
     trigger = EventTrigger(cfg)
     raw = _sample_mock_raw_game_data()
     raw["gameData"]["gameTime"] = 20.0
     raw["events"]["Events"] = [{"EventID": 1, "EventName": "GameStart", "EventTime": 0.0}]
     trigger.evaluate(parse_all_game_data(raw, cfg))
 
-    # 2 kills within 15s should NOT auto-trigger an instant teamfight callout
+    # 2 kills within 15s triggers post-fight resource conversion (fast 2-5s response)
     raw["gameData"]["gameTime"] = 60.0
     raw["events"]["Events"].extend(
         [
@@ -1548,14 +1548,14 @@ def test_trigger_skips_instant_teamfight_burst_and_uses_80s_objective_lead() -> 
         ]
     )
     d_tf = trigger.evaluate(parse_all_game_data(raw, cfg))
-    assert not d_tf.should_analyze
+    assert d_tf.should_analyze
+    assert "团战" in d_tf.reason
 
-    # Dragon at 300s -> 225s (75s remaining) triggers 80s lead warning
-    raw["gameData"]["gameTime"] = 225.0
+    # Dragon at 300s -> 250s (50s remaining) triggers 55s lead warning
+    raw["gameData"]["gameTime"] = 250.0
     d_obj = trigger.evaluate(parse_all_game_data(raw, cfg))
     assert d_obj.should_analyze
     assert "小龙" in d_obj.reason
-    assert "未来1分钟" in d_obj.reason
 
 
 def test_check_decision_staleness_guards_latency_death_and_objective() -> None:
@@ -1567,20 +1567,20 @@ def test_check_decision_staleness_guards_latency_death_and_objective() -> None:
         should_notify=True,
         urgency="medium",
         direction="推完中线回城补装，提前占小龙视野",
-        reason="小龙75秒刷新且手里有1150金",
-        next_objective="小龙 1:15",
-        duration_sec=8.5,
+        reason="小龙50秒刷新且手里有1150金",
+        next_objective="小龙 0:50",
+        duration_sec=4.2,
     )
-    assert _check_decision_staleness(snap_before, snap_before, fast_dec, "小龙还有约75秒刷新") == ""
+    assert _check_decision_staleness(snap_before, snap_before, fast_dec, "小龙还有约50秒刷新") == ""
 
-    # Slow automatic decision suppressed, manual decision allowed
+    # Slow automatic decision (>12s) suppressed, manual decision allowed
     slow_dec = CoachDecision(
         should_notify=True,
         urgency="medium",
         direction="推完中线回城",
         reason="耗时过长测试",
         next_objective="小龙",
-        duration_sec=22.4,
+        duration_sec=13.5,
     )
     assert "耗时过长" in _check_decision_staleness(snap_before, snap_before, slow_dec, "定时规划")
     assert _check_decision_staleness(snap_before, snap_before, slow_dec, "手动触发", is_manual=True) == ""

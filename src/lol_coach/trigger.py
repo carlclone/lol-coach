@@ -80,31 +80,43 @@ class EventTrigger:
             self._last_trigger_game_time = snap.game_time
             return TriggerDecision(should_analyze=True, reason=obj_reason)
 
-        # 3. High-impact live events (turret/inhib/epic monster kill) -> plan next 1-minute tempo
+        # 3. High-impact live events (turret/inhib/epic monster kill)
         for ev in new_events:
             ev_name = ev.get("EventName", "")
             if ev_name in {"TurretKilled", "InhibKilled", "DragonKill", "BaronKill", "HeraldKill", "AtakhanKill"}:
                 if not in_cooldown:
                     self._last_trigger_game_time = snap.game_time
-                    return TriggerDecision(should_analyze=True, reason=f"重大事件({ev_name})后规划下一分钟节奏")
+                    return TriggerDecision(should_analyze=True, reason=f"重大事件({ev_name})后规划下一步节奏")
 
-        # 4. Player died -> perfect window to read next 1-minute macro plan while respawning
+        # 4. Teamfight burst (>= 2 champion kills within last 15s) -> fast 2-5s response handles post-fight conversion
+        recent_kills = [
+            ev
+            for ev in snap.events
+            if ev.get("EventName") == "ChampionKill"
+            and (snap.game_time - float(ev.get("EventTime", 0.0))) <= 15.0
+        ]
+        if len(recent_kills) >= 2 and any(ev.get("EventName") == "ChampionKill" for ev in new_events):
+            if not in_cooldown:
+                self._last_trigger_game_time = snap.game_time
+                return TriggerDecision(should_analyze=True, reason="团战爆发后残局与资源转化判断")
+
+        # 5. Player died -> perfect window to read next macro plan while respawning
         if just_died and not in_cooldown:
             self._last_trigger_game_time = snap.game_time
-            return TriggerDecision(should_analyze=True, reason="己方阵亡，规划复活后未来1分钟转线与补装方向")
+            return TriggerDecision(should_analyze=True, reason="己方阵亡，规划复活后转线与补装方向")
 
-        # 5. Player completed a major legendary item spike
+        # 6. Player completed a major legendary item spike
         if new_items and not in_cooldown:
             self._last_trigger_game_time = snap.game_time
             return TriggerDecision(
                 should_analyze=True,
-                reason=f"关键大件成型({', '.join(sorted(new_items))})，规划未来1分钟强势期节奏",
+                reason=f"关键大件成型({', '.join(sorted(new_items))})，评估强势期进攻节奏",
             )
 
-        # 6. Periodic fallback
+        # 7. Periodic fallback
         if self._opening_sent and elapsed >= self._cfg.periodic_fallback_sec:
             self._last_trigger_game_time = snap.game_time
-            return TriggerDecision(should_analyze=True, reason="定时未来1分钟宏观局势规划")
+            return TriggerDecision(should_analyze=True, reason="定时宏观局势巡检")
 
         return TriggerDecision(should_analyze=False)
 
@@ -131,5 +143,5 @@ class EventTrigger:
             token = f"{key}:{count}"
             if 5 <= secs <= lead and token not in self._warned_objectives:
                 self._warned_objectives.add(token)
-                return f"{label}还有约{secs}秒刷新，提前规划未来1分钟兵线、回城与视野布局"
+                return f"{label}还有约{secs}秒刷新，提前布局兵线、回城与视野"
         return None

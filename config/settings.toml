@@ -87,8 +87,8 @@ poll_interval_sec = 1.0
 min_cooldown_sec = 25.0
 # Periodic check if nothing major happened for N seconds
 periodic_fallback_sec = 60.0
-# Warn N seconds before Dragon / Herald / Baron spawns (aligns with next-1-minute macro planning)
-objective_lead_sec = 80
+# Warn N seconds before Dragon / Herald / Baron spawns (fast 2-5s response leaves ~50s to prep wave & vision)
+objective_lead_sec = 55
 # Manual instant callout hotkey (bypasses cooldown). Examples: "f8", "f9", "scroll_lock"
 hotkey = "f8"
 # Toggle the pre-game tactical briefing card on/off anytime during a match (empty to disable)
