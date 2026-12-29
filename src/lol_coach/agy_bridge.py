@@ -391,7 +391,7 @@ class AgyPreGameAdvisor:
                 "请结合最新已选/预选/禁用/分路、队友画像变化，以及【对位胜率关系】和【中野2v2强度】（优先参考外部 OP.GG 数据），更新："
                 "换位建议、队友画像、实时胜算（win_probability 0-100，权重向【中路、打野、AD位】倾斜，上辅权重低；winrate_assessment 简短胜率情况）、"
                 "秒退建议（dodge_advice：<40%强烈建议秒退，40-44%可考虑秒退，>=45%建议正常对局），"
-                "以及 recommendations（2~3个熟练池英雄）和 unfamiliar_recommendations（3个非熟练池但切合阵容/对位克制/中野2v2强势的英雄），理由中简明体现对位胜率或中野2v2强度。"
+                "以及 recommendations（2~3个近期常用英雄）和 unfamiliar_recommendations（3个近期常用池外但切合阵容/对位克制/中野2v2强势的英雄），理由中简明体现对位胜率或中野2v2强度。"
                 "严禁推荐已禁用/已选英雄，两组勿重复，全部简短中文。\n"
                 f"【当前选人JSON】{draft_json}{stats_line}"
             )
@@ -401,13 +401,13 @@ class AgyPreGameAdvisor:
             "不要长篇思考或反复推敲，所有字段用极简中文短语，确保在选人结束前返回。\n"
             "请根据双方已选/预选/禁用、玩家分路与英雄池、ally_profiles 队友画像，以及外部 OP.GG 对位胜率与中野2v2数据（如有），输出：\n"
             "1. swap_suggestion：结合分路匹配与 ally_profiles 主玩/补位标记判断是否换位；无换位机会或路人匿名简写“无需换位”。\n"
-            "2. teammate_notes：提炼绝活队友/补位预警/练英雄提示；全匿名无信号可留空字符串。\n"
-            "3. 严禁对“匿名路人”编造战绩或熟练度，只依据 JSON 真实字段；外部对位/协同胜率仅引用提供的真实数据，无数据时结合版本常识判断且不编造精确百分比。\n"
+            "2. teammate_notes：提炼队友近10场单双排胜率/KDA/连胜败、补位预警或当前英雄0场练英雄提示；全匿名无信号可留空字符串。\n"
+            "3. 严禁对“匿名路人”编造战绩，只依据 JSON 真实字段；外部对位/协同胜率仅引用提供的真实数据，无数据时结合版本常识判断且不编造精确百分比。\n"
             "4. win_probability（0-100整数）、winrate_assessment（<=44字）与 dodge_advice（<=40字）：\n"
-            "   - 权重重点向【中路、打野、AD位】倾斜，充分纳入【对位胜率关系】与【中野2v2强度】（抢线权/河道巢虫2v2作战力/中野组合协同）；上辅权重较低，非极端情况不因上辅单一劣势建议秒退。\n"
+            "   - 权重重点向【中路、打野、AD位】倾斜，充分纳入【对位胜率关系】、【中野2v2强度】（抢线权/河道巢虫2v2作战力/中野组合协同）与可见玩家近10场单双排状态（胜率/KDA/连胜败/是否补位/当前英雄近期场次）；上辅权重较低，非极端情况不因上辅单一劣势建议秒退。\n"
             "   - dodge_advice：<40输出“强烈建议秒退：<原因>”；40~44输出“可考虑秒退：<原因>”；>=45输出“建议正常对局：<原因>”。\n"
-            "5. recommendations（2~3个）：优先从 preferred_pool/mastery_pool 选兼顾【对位胜率优势】、【中野2v2强度】与阵容契合的英雄；池空或全被ban/选再给版本万金油。reason 需简明体现对位胜率/克制或中野2v2强度（有外部数据时可简带胜率）。\n"
-            "6. unfamiliar_recommendations（固定3个）：从 preferred_pool 和 mastery_pool 之外选3个最切合当前阵容、对位胜率克制明显或中野2v2强度极高的英雄，勿与 recommendations 重复，reason 同样简明体现对位胜率或中野2v2优势。\n"
+            "5. recommendations（2~3个）：优先从 preferred_pool/recent_ranked_pool 选兼顾【对位胜率优势】、【中野2v2强度】与阵容契合的英雄；池空或全被ban/选再给版本万金油。reason 需简明体现对位胜率/克制或中野2v2强度（有外部数据时可简带胜率）。\n"
+            "6. unfamiliar_recommendations（固定3个）：从 preferred_pool 和 recent_ranked_pool 之外选3个最切合当前阵容、对位胜率克制明显或中野2v2强度极高的英雄，勿与 recommendations 重复，reason 同样简明体现对位胜率或中野2v2优势。\n"
             "7. 两组均严禁推荐已禁用（bans）或已选走的英雄。\n"
             f"【当前选人JSON】{draft_json}{stats_line}"
         )
@@ -519,11 +519,11 @@ class AgyPreGameAdvisor:
             f"你是王者段位英雄联盟战术教练。现在处于【{source_label}】，"
             f"{urgency_note}"
             "请基于双方 10 人完整阵容"
-            "（若 JSON 中附带了 ally_profiles 或 player_profiles 双方熟练度/近期位置胜率/补位画像，请一并结合），"
+            "（若 JSON 中附带了 ally_profiles 或 player_profiles 双方近10场单双排胜率/KDA/常用英雄/位置补位画像，请一并结合），"
             "为玩家生成胜算评估与一份结构化、可直接照做的本局战术简报：\n"
-            "1. win_probability（0-100 整数）：综合 10 人阵容克制、对位胜率关系、中野 2v2 强度、团战协同与可见玩家胜率/熟练度/补位标记，客观估算己方本局胜率；"
-            "评估权重重点向【中路、打野、AD位】倾斜（三核心C位与节奏位的对位胜率、中野2v2强度、熟练度与补位影响最大），上单与辅助权重较低。\n"
-            "2. winrate_assessment（<=44字）：简明总结本局胜算与胜率情况（优先点明中野AD核心位的对位胜率、中野2v2强弱、风险或绝活点）。\n"
+            "1. win_probability（0-100 整数）：综合 10 人阵容克制、对位胜率关系、中野 2v2 强度、团战协同与可见玩家近10场单双排胜率/KDA/连胜败/补位标记，客观估算己方本局胜率；"
+            "评估权重重点向【中路、打野、AD位】倾斜（三核心C位与节奏位的对位胜率、中野2v2强度、近10场排位状态与补位影响最大），上单与辅助权重较低。\n"
+            "2. winrate_assessment（<=44字）：简明总结本局胜算与胜率情况（优先点明中野AD核心位的对位胜率、中野2v2强弱、近10场排位状态或风险点）。\n"
             f"3. dodge_advice（<=40字）：{dodge_rule}\n"
             "4. role_identity：明确玩家在这套 10 人阵容里的核心身份定位（如主C/副C/开团先手/边线单带/保排反手）。\n"
             "5. skill_tips：本英雄最核心的技能用法提示（Q/W/E/R/被动核心连招、机制细节，以及针对敌方阵容必须捏住的关键技能）。\n"
@@ -595,7 +595,7 @@ class AgyCoachSession:
                 self._opening_plan = f"定位:{plan.role_identity} | 团战:{plan.teamfight_plan}"
 
     def set_lineup_profiles(self, profiles: dict[str, list[str]] | None) -> None:
-        """Attach 10-player mastery & recent role scouting profiles fetched once match enters InProgress."""
+        """Attach 10-player recent Ranked Solo/Duo scouting profiles fetched once match enters InProgress."""
         with self._lock:
             self._lineup_profiles = profiles
 
@@ -794,7 +794,7 @@ class AgyCoachSession:
             if self._lineup_profiles:
                 allies_p = self._lineup_profiles.get("allies") or []
                 enemies_p = self._lineup_profiles.get("enemies") or []
-                prof_lines = ["【本局双方熟练度与位置画像（官方开局公开数据）】"]
+                prof_lines = ["【本局双方近期单双排画像（近10场官方开局公开数据）】"]
                 if allies_p:
                     prof_lines.append("己方：" + "；".join(allies_p))
                 if enemies_p:

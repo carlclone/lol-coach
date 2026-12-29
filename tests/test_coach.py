@@ -28,11 +28,14 @@ from lol_coach.config import (
     AgyConfig,
     ArchiveConfig,
     OverlayConfig,
+    PreGameConfig,
     TriggerConfig,
     load_config,
     save_config_updates,
 )
 from lol_coach.lcu_client import (
+    ChampionStat,
+    LcuClient,
     PlayerProfile,
     PositionStat,
     _discover_from_ux_logs,
@@ -199,7 +202,7 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
     session.reset_match(keep_pregame_plan=True)
     session.set_lineup_profiles(
         {
-            "allies": ["上单:亚托克斯 — 位置匹配:主玩 | 高熟练池:亚托克斯(28.0万)"],
+            "allies": ["上单:亚托克斯 — 位置匹配:主玩 | 近10场单双排:7胜3负(70%,KDA 4.1) | 常用:亚托克斯(6场83%)"],
             "enemies": ["打野:李青 — 位置匹配:疑似补位 | 近期主玩:辅助(12场58%)"],
         }
     )
@@ -216,7 +219,7 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
     assert "身份定位：中期节奏发动机与侧翼抓单核心" in prompt
     assert "技能核心：W加速拉扯接R贴脸保E命中，始终留一段R防盲僧踢回" in prompt
     assert "团战打法：等前排吃发条大招后再R进场盯金克丝，防盲僧踢回" in prompt
-    assert "双方熟练度与位置画像" in prompt
+    assert "双方近期单双排画像" in prompt
     assert "李青 — 位置匹配:疑似补位" in prompt
 
 
@@ -532,7 +535,7 @@ def test_match_archive_full_lifecycle_json_md_and_frames(tmp_path: Path) -> None
     assert "胜算评估" in md
     assert "秒退建议" in md
     assert "换位建议" in md
-    assert "双方熟练度与位置画像" in md
+    assert "双方近期单双排画像" in md
     assert "## 局前战术简报" in md
     assert "推完中线立刻抢小龙河道视野" in md
     assert "静默未弹窗" in md
@@ -568,45 +571,99 @@ def test_match_archive_dodged_pregame_and_midgame_interrupt(tmp_path: Path) -> N
     assert interrupted_data["final_summary"]["me"]["kills"] == 4
 
 
-def test_build_player_profile_filters_aram_remake_and_computes_role_fit() -> None:
-    champ_map = {103: "阿狸", 64: "李青", 234: "佛耶戈"}
-    masteries = [
-        {"championId": 103, "championLevel": 12, "championPoints": 215000},
-        {"championId": 64, "championLevel": 3, "championPoints": 11200},
-    ]
+def test_build_player_profile_filters_soloq_only_caps_at_10_and_computes_metrics() -> None:
+    champ_map = {103: "阿狸", 64: "李青", 234: "佛耶戈", 134: "辛德拉"}
     match_history = {
         "games": {
             "games": [
-                # 4 mid wins + 1 mid loss (CLASSIC)
+                # 3 newest mid wins on Ahri (queueId=420) -> 3-game win streak
                 *[
                     {
+                        "queueId": 420,
+                        "gameCreation": 20000 - i * 100,
                         "gameMode": "CLASSIC",
                         "mapId": 11,
                         "gameDuration": 1600,
                         "participants": [
-                            {"championId": 103, "stats": {"win": i < 4}, "timeline": {"lane": "MIDDLE", "role": "SOLO"}}
+                            {
+                                "championId": 103,
+                                "stats": {"win": True, "kills": 8, "deaths": 2, "assists": 6},
+                                "timeline": {"lane": "MIDDLE", "role": "SOLO"},
+                            }
                         ],
                     }
-                    for i in range(5)
+                    for i in range(3)
                 ],
-                # 2 support games (BOTTOM + DUO_SUPPORT)
+                # 2 older mid losses on Syndra (queueId=420)
                 *[
                     {
+                        "queueId": 420,
+                        "gameCreation": 19000 - i * 100,
+                        "gameMode": "CLASSIC",
+                        "mapId": 11,
+                        "gameDuration": 1700,
+                        "participants": [
+                            {
+                                "championId": 134,
+                                "stats": {"win": False, "kills": 3, "deaths": 5, "assists": 4},
+                                "timeline": {"lane": "MIDDLE", "role": "SOLO"},
+                            }
+                        ],
+                    }
+                    for i in range(2)
+                ],
+                # 2 support wins on Ahri (queueId=420)
+                *[
+                    {
+                        "queueId": 420,
+                        "gameCreation": 18000 - i * 100,
                         "gameMode": "CLASSIC",
                         "mapId": 11,
                         "gameDuration": 1500,
                         "participants": [
                             {
                                 "championId": 103,
-                                "stats": {"win": True},
+                                "stats": {"win": True, "kills": 2, "deaths": 2, "assists": 12},
                                 "timeline": {"lane": "BOTTOM", "role": "DUO_SUPPORT"},
                             }
                         ],
                     }
-                    for _ in range(2)
+                    for i in range(2)
                 ],
-                # ARAM game -> must be ignored for SR lane stats
+                # Flex Ranked (queueId=440) -> must be ignored
                 {
+                    "queueId": 440,
+                    "gameCreation": 19950,
+                    "gameMode": "CLASSIC",
+                    "mapId": 11,
+                    "gameDuration": 1800,
+                    "participants": [
+                        {
+                            "championId": 64,
+                            "stats": {"win": True, "kills": 15, "deaths": 1, "assists": 10},
+                            "timeline": {"lane": "JUNGLE", "role": "NONE"},
+                        }
+                    ],
+                },
+                # Normal Draft (queueId=400) -> must be ignored
+                {
+                    "queueId": 400,
+                    "gameCreation": 19940,
+                    "gameMode": "CLASSIC",
+                    "mapId": 11,
+                    "gameDuration": 1800,
+                    "participants": [
+                        {
+                            "championId": 64,
+                            "stats": {"win": False, "kills": 0, "deaths": 10, "assists": 0},
+                            "timeline": {"lane": "JUNGLE", "role": "NONE"},
+                        }
+                    ],
+                },
+                # ARAM (queueId=450) -> must be ignored
+                {
+                    "queueId": 450,
+                    "gameCreation": 19930,
                     "gameMode": "ARAM",
                     "mapId": 12,
                     "gameDuration": 1000,
@@ -614,8 +671,10 @@ def test_build_player_profile_filters_aram_remake_and_computes_role_fit() -> Non
                         {"championId": 64, "stats": {"win": False}, "timeline": {"lane": "JUNGLE", "role": "NONE"}}
                     ],
                 },
-                # 3-minute remake -> must be ignored
+                # 3-minute SoloQ remake -> must be ignored
                 {
+                    "queueId": 420,
+                    "gameCreation": 19920,
                     "gameMode": "CLASSIC",
                     "mapId": 11,
                     "gameDuration": 180,
@@ -623,22 +682,113 @@ def test_build_player_profile_filters_aram_remake_and_computes_role_fit() -> Non
                         {"championId": 64, "stats": {"win": False}, "timeline": {"lane": "JUNGLE", "role": "NONE"}}
                     ],
                 },
+                # 5 more older SoloQ games on Lee Sin -> only 3 of these fit within max_games=10
+                *[
+                    {
+                        "queueId": 420,
+                        "gameCreation": 17000 - i * 100,
+                        "gameMode": "CLASSIC",
+                        "mapId": 11,
+                        "gameDuration": 1600,
+                        "participants": [
+                            {
+                                "championId": 64,
+                                "stats": {"win": i == 0, "kills": 4, "deaths": 4, "assists": 6},
+                                "timeline": {"lane": "TOP", "role": "SOLO"},
+                            }
+                        ],
+                    }
+                    for i in range(5)
+                ],
             ]
         }
     }
 
-    prof = build_player_profile("test-puuid", masteries, match_history, champ_map)
-    assert prof.recent_games == 7
-    assert prof.primary_positions() == ["middle", "utility"]
+    prof = build_player_profile("test-puuid", match_history, champ_map, max_games=10)
+    assert prof.recent_games == 10
+    assert prof.recent_wins == 6
+    assert prof.winrate_pct == 60
+    assert prof.streak_type == "win"
+    assert prof.streak_count == 3
+    assert prof.streak_label == "3连胜"
+    assert prof.primary_positions() == ["middle", "top"]
     assert prof.position_fit("middle") == "主玩"
-    assert prof.position_fit("utility") == "次玩"
+    assert prof.position_fit("top") == "次玩"
     assert prof.position_fit("jungle") == "疑似补位"
-    assert "绝活" in prof.champion_mastery_label("阿狸")
-    assert "低熟练" in prof.champion_mastery_label("李青")
-    assert "无熟练度记录" in prof.champion_mastery_label("佛耶戈")
-    summary = prof.to_compact_summary(assigned_pos="jungle", target_champ="李青")
+    assert prof.recent_champion_pool() == ["阿狸", "李青", "辛德拉"]
+    assert "近10场5场100%胜率" in prof.champion_recent_label("阿狸")
+    assert "近10场单双排0场(疑似练英雄)" in prof.champion_recent_label("佛耶戈")
+
+    summary = prof.to_compact_summary(assigned_pos="jungle", target_champ="佛耶戈")
     assert "位置匹配:疑似补位" in summary
-    assert "中单(5场80%)" in summary
+    assert "近10场单双排:6胜4负(60%" in summary
+    assert "3连胜" in summary
+    assert "中单(5场60%)" in summary
+    assert "常用:阿狸(5场100%)" in summary
+    assert "当前佛耶戈:近10场单双排0场(疑似练英雄)" in summary
+
+
+def test_lcu_client_paginates_match_history_to_collect_10_soloq_games() -> None:
+    client = LcuClient(PreGameConfig(teammate_recent_matches=10))
+    client._champ_map = {103: "阿狸", 64: "李青"}
+
+    # Page 0: 14 ARAM + 6 SoloQ (total 20 games) -> must fetch page 1
+    page0_games = [
+        {"queueId": 450, "gameDuration": 900, "participants": [{"championId": 64, "stats": {"win": False}}]}
+        for _ in range(14)
+    ] + [
+        {
+            "queueId": 420,
+            "gameCreation": 2000 - i,
+            "gameDuration": 1500,
+            "participants": [
+                {
+                    "championId": 103,
+                    "stats": {"win": True, "kills": 6, "deaths": 2, "assists": 4},
+                    "timeline": {"lane": "MIDDLE", "role": "SOLO"},
+                }
+            ],
+        }
+        for i in range(6)
+    ]
+    # Page 1: 6 SoloQ games -> enough to reach 10 SoloQ games, should stop before page 2
+    page1_games = [
+        {
+            "queueId": 420,
+            "gameCreation": 1000 - i,
+            "gameDuration": 1500,
+            "participants": [
+                {
+                    "championId": 64,
+                    "stats": {"win": False, "kills": 2, "deaths": 4, "assists": 6},
+                    "timeline": {"lane": "JUNGLE", "role": "NONE"},
+                }
+            ],
+        }
+        for i in range(6)
+    ]
+
+    calls: list[dict[str, int]] = []
+
+    def fake_get(path: str, *, params=None, timeout=None, disconnect_on_error=True):
+        assert "/lol-match-history/v1/products/lol/test-puuid/matches" == path
+        calls.append(dict(params or {}))
+        if params["begIndex"] == 0:
+            return 200, {"games": {"games": page0_games}}
+        if params["begIndex"] == 20:
+            return 200, {"games": {"games": page1_games}}
+        raise AssertionError("Should not request page 2 once 10 SoloQ games are collected")
+
+    with patch.object(client, "_get_json_with_status", side_effect=fake_get):
+        prof = client._fetch_player_profile("test-puuid")
+
+    assert prof is not None
+    assert len(calls) == 2
+    assert calls[0] == {"begIndex": 0, "endIndex": 19}
+    assert calls[1] == {"begIndex": 20, "endIndex": 39}
+    assert prof.recent_games == 10
+    assert prof.recent_wins == 6
+    assert prof.recent_champion_pool() == ["阿狸", "李青"]
 
 
 def test_champ_select_respects_hidden_anonymity_and_planning_swap_context() -> None:
@@ -673,11 +823,11 @@ def test_champ_select_respects_hidden_anonymity_and_planning_swap_context() -> N
     }
     me_prof = PlayerProfile(
         puuid="me-puuid",
-        top_mastery=[("阿狸", 10, 180000)],
-        mastery_by_champ={"阿狸": (10, 180000)},
-        recent_positions=[PositionStat("middle", 12, 8)],
-        recent_games=12,
-        recent_wins=8,
+        recent_positions=[PositionStat("middle", 10, 7)],
+        recent_champions=[ChampionStat("阿狸", 6, 5, kills=40, deaths=12, assists=45)],
+        champion_stats={"阿狸": ChampionStat("阿狸", 6, 5, kills=40, deaths=12, assists=45)},
+        recent_games=10,
+        recent_wins=7,
     )
     snap = parse_champ_select_session(
         raw_session=raw,
@@ -695,8 +845,10 @@ def test_champ_select_respects_hidden_anonymity_and_planning_swap_context() -> N
     assert snap.has_swap_analysis_context() is True
     assert snap.my_is_autofilled is True
     assert snap.my_preferred_positions == ["middle"]
+    assert snap.recent_pool == ["阿狸"]
     compact = snap.to_compact_dict()
     assert compact["my_position_fit"] == "疑似补位"
+    assert compact["recent_ranked_pool"] == ["阿狸"]
     assert any("匿名路人,官方标记补位" in line for line in compact["ally_profiles"])
 
 
@@ -1094,13 +1246,16 @@ def test_pregame_winrate_and_dodge_schemas_and_profile_summary() -> None:
 
     profile = PlayerProfile(
         puuid="test-puuid",
-        recent_positions=[PositionStat("middle", games=10, wins=6)],
-        recent_games=15,
-        recent_wins=9,
+        recent_positions=[PositionStat("middle", games=7, wins=5)],
+        recent_games=10,
+        recent_wins=6,
+        recent_kills=65,
+        recent_deaths=25,
+        recent_assists=70,
     )
     summary = profile.to_compact_summary(assigned_pos="middle")
-    assert "近15场胜率:60%" in summary
-    assert "近期主玩:中单(10场60%)" in summary
+    assert "近10场单双排:6胜4负(60%,KDA 5.4)" in summary
+    assert "近期主玩:中单(7场71%)" in summary
 
     cfg = load_config()
     pick_schema = json.loads(cfg.agy.champ_pick_schema_path.read_text(encoding="utf-8"))

@@ -67,7 +67,7 @@ class PreGameConfig:
     preferred_champions: list[str] = field(default_factory=list)
     preferred_positions: list[str] = field(default_factory=list)
     analyze_teammates: bool = True
-    teammate_recent_matches: int = 20
+    teammate_recent_matches: int = 10
     fallback_briefing_in_game: bool = True
     matchup_stats_enabled: bool = True
     matchup_stats_tier: str = "emerald_plus"

@@ -13,7 +13,7 @@
     },
     "winrate_assessment": {
       "type": "string",
-      "description": "Concise Chinese summary of the finalized 10-player winrate/odds outlook (comp matchup + visible winrates/autofill/mastery), <= 44 chars."
+      "description": "Concise Chinese summary of the finalized 10-player winrate/odds outlook (comp matchup + visible players' recent 10 SoloQ winrate/KDA/autofill), <= 44 chars."
     },
     "dodge_advice": {
       "type": "string",

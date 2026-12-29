@@ -11,7 +11,7 @@
     },
     "teammate_notes": {
       "type": "string",
-      "description": "Brief Chinese scouting note on visible teammates' high-mastery mains, autofill alerts, or first-time picks; empty string if no notable signal, <= 48 chars."
+      "description": "Brief Chinese scouting note on visible teammates' recent 10 SoloQ winrate/KDA/streaks, autofill alerts, or 0-game practice picks; empty string if no notable signal, <= 48 chars."
     },
     "win_probability": {
       "type": "integer",
@@ -21,7 +21,7 @@
     },
     "winrate_assessment": {
       "type": "string",
-      "description": "Concise Chinese summary of current winrate/odds situation combining lane matchup winrates, Mid-Jungle 2v2 strength, comp strengths/weaknesses, and visible player winrates/autofill/mastery, <= 44 chars."
+      "description": "Concise Chinese summary of current winrate/odds situation combining lane matchup winrates, Mid-Jungle 2v2 strength, comp strengths/weaknesses, and visible players' recent 10 SoloQ winrate/KDA/autofill, <= 44 chars."
     },
     "dodge_advice": {
       "type": "string",
@@ -36,7 +36,7 @@
         "properties": {
           "champion": {
             "type": "string",
-            "description": "Recommended champion name in Chinese from player's preferred_pool/mastery_pool when available."
+            "description": "Recommended champion name in Chinese from player's preferred_pool/recent_ranked_pool when available."
           },
           "reason": {
             "type": "string",
@@ -55,7 +55,7 @@
         "properties": {
           "champion": {
             "type": "string",
-            "description": "Recommended champion name in Chinese OUTSIDE player's preferred_pool and mastery_pool that fits the current team comp, lane matchup winrate, and Mid-Jungle 2v2 strength."
+            "description": "Recommended champion name in Chinese OUTSIDE player's preferred_pool and recent_ranked_pool that fits the current team comp, lane matchup winrate, and Mid-Jungle 2v2 strength."
           },
           "reason": {
             "type": "string",

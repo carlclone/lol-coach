@@ -407,7 +407,7 @@ class MatchupStatsProvider:
         if not our_wr_by_id:
             return {}
 
-        pool_names = list(dict.fromkeys(draft.preferred_pool + draft.mastery_pool))
+        pool_names = list(dict.fromkeys(draft.preferred_pool + draft.recent_pool))
         pool_entries: list[tuple[float, int, str]] = []
         seen_ids: set[int] = set()
         for name in pool_names:

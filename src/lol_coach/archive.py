@@ -278,7 +278,7 @@ def render_match_markdown(record: dict[str, Any]) -> str:
 
     lineup_profiles = record.get("lineup_profiles")
     if isinstance(lineup_profiles, dict) and (lineup_profiles.get("allies") or lineup_profiles.get("enemies")):
-        lines.append("## 双方熟练度与位置画像（开局官方公开数据）")
+        lines.append("## 双方近期单双排画像（近10场官方公开数据）")
         lines.append("")
         for side_title, side_key in (("己方画像", "allies"), ("敌方画像", "enemies")):
             entries = lineup_profiles.get(side_key) or []

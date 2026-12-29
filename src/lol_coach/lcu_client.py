@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 
 EMPTY_PUUID = "00000000-0000-0000-0000-000000000000"
 _PROFILE_CACHE_TTL_SEC = 600.0
+RANKED_SOLO_QUEUE_ID = 420
+_MATCH_HISTORY_PAGE_SIZE = 20
+_MATCH_HISTORY_MAX_PAGES = 3
+_MATCH_HISTORY_TIMEOUT_SEC = 6.0
 
 POSITION_LABELS = {
     "top": "上单",
@@ -75,14 +79,6 @@ def _normalize_pos(raw_pos: str) -> str:
     return POSITION_LABELS.get(key, raw_pos or "补位")
 
 
-def _format_mastery_points(points: int) -> str:
-    if points >= 10000:
-        return f"{points / 10000:.1f}万"
-    if points >= 1000:
-        return f"{points / 1000:.1f}千"
-    return str(max(0, points))
-
-
 def _is_valid_puuid(puuid: str) -> bool:
     cleaned = puuid.strip()
     return bool(cleaned) and cleaned != EMPTY_PUUID
@@ -106,14 +102,68 @@ class PositionStat:
 
 
 @dataclass(slots=True)
+class ChampionStat:
+    champion: str
+    games: int
+    wins: int
+    kills: int = 0
+    deaths: int = 0
+    assists: int = 0
+
+    @property
+    def winrate_pct(self) -> int:
+        if self.games <= 0:
+            return 0
+        return int(round(self.wins / self.games * 100))
+
+    @property
+    def kda(self) -> float:
+        return (self.kills + self.assists) / max(1, self.deaths)
+
+    @property
+    def kda_str(self) -> str:
+        return f"{self.kda:.1f}"
+
+
+@dataclass(slots=True)
 class PlayerProfile:
     puuid: str
-    top_mastery: list[tuple[str, int, int]] = field(default_factory=list)  # (champ, level, points)
-    mastery_by_champ: dict[str, tuple[int, int]] = field(default_factory=dict)  # champ -> (level, points)
     recent_positions: list[PositionStat] = field(default_factory=list)
+    recent_champions: list[ChampionStat] = field(default_factory=list)
+    champion_stats: dict[str, ChampionStat] = field(default_factory=dict)
     recent_games: int = 0
     recent_wins: int = 0
+    recent_kills: int = 0
+    recent_deaths: int = 0
+    recent_assists: int = 0
+    streak_type: str = ""  # "win" | "loss" | ""
+    streak_count: int = 0
     history_hidden: bool = False
+
+    @property
+    def winrate_pct(self) -> int:
+        if self.recent_games <= 0:
+            return 0
+        return int(round(self.recent_wins / self.recent_games * 100))
+
+    @property
+    def avg_kda(self) -> float:
+        if self.recent_games <= 0:
+            return 0.0
+        return (self.recent_kills + self.recent_assists) / max(1, self.recent_deaths)
+
+    @property
+    def streak_label(self) -> str:
+        if self.streak_count < 2:
+            return ""
+        if self.streak_type == "win":
+            return f"{self.streak_count}连胜"
+        if self.streak_type == "loss":
+            return f"{self.streak_count}连败"
+        return ""
+
+    def recent_champion_pool(self, limit: int = 12) -> list[str]:
+        return [c.champion for c in self.recent_champions[:limit] if c.champion]
 
     def primary_positions(self, limit: int = 2) -> list[str]:
         if not self.recent_positions:
@@ -138,18 +188,13 @@ class PlayerProfile:
                 return "少玩/偏补位"
         return "疑似补位"
 
-    def champion_mastery_label(self, champion: str) -> str:
-        if not champion:
+    def champion_recent_label(self, champion: str) -> str:
+        if not champion or self.recent_games <= 0:
             return ""
-        info = self.mastery_by_champ.get(champion)
-        if info is None:
-            return "无熟练度记录(疑似练英雄)" if self.mastery_by_champ else ""
-        level, points = info
-        if points >= 100000 or level >= 10:
-            return f"绝活(Lv{level}/{_format_mastery_points(points)})"
-        if points >= 30000 or level >= 5:
-            return f"熟练(Lv{level}/{_format_mastery_points(points)})"
-        return f"低熟练(Lv{level}/{_format_mastery_points(points)})"
+        stat = self.champion_stats.get(champion)
+        if stat is None:
+            return f"近{self.recent_games}场单双排0场(疑似练英雄)"
+        return f"近{self.recent_games}场{stat.games}场{stat.winrate_pct}%胜率(KDA {stat.kda_str})"
 
     def to_compact_summary(self, assigned_pos: str = "", target_champ: str = "") -> str:
         parts: list[str] = []
@@ -157,30 +202,36 @@ class PlayerProfile:
         if fit:
             parts.append(f"位置匹配:{fit}")
 
-        if self.recent_positions:
-            pos_str = "/".join(
-                f"{p.label}({p.games}场{p.winrate_pct}%)" for p in self.recent_positions[:2]
+        if self.recent_games > 0:
+            losses = max(0, self.recent_games - self.recent_wins)
+            meta_items = [f"{self.winrate_pct}%"]
+            if self.recent_kills or self.recent_deaths or self.recent_assists:
+                meta_items.append(f"KDA {self.avg_kda:.1f}")
+            if self.streak_label:
+                meta_items.append(self.streak_label)
+            parts.append(
+                f"近{self.recent_games}场单双排:{self.recent_wins}胜{losses}负({','.join(meta_items)})"
             )
-            overall_wr = int(round(self.recent_wins / self.recent_games * 100)) if self.recent_games > 0 else 0
-            if self.recent_games >= 3:
-                parts.append(f"近{self.recent_games}场胜率:{overall_wr}% | 近期主玩:{pos_str}")
-            else:
+            if self.recent_positions:
+                pos_str = "/".join(
+                    f"{p.label}({p.games}场{p.winrate_pct}%)" for p in self.recent_positions[:2]
+                )
                 parts.append(f"近期主玩:{pos_str}")
+            if self.recent_champions:
+                champ_str = ",".join(
+                    f"{c.champion}({c.games}场{c.winrate_pct}%)" for c in self.recent_champions[:3]
+                )
+                parts.append(f"常用:{champ_str}")
+            if target_champ:
+                c_label = self.champion_recent_label(target_champ)
+                if c_label:
+                    parts.append(f"当前{target_champ}:{c_label}")
         elif self.history_hidden:
             parts.append("近期战绩隐藏")
+        else:
+            parts.append("近期无单双排记录")
 
-        if self.top_mastery:
-            top_str = ",".join(
-                f"{name}({_format_mastery_points(pts)})" for name, _lv, pts in self.top_mastery[:3]
-            )
-            parts.append(f"高熟练池:{top_str}")
-
-        if target_champ:
-            m_label = self.champion_mastery_label(target_champ)
-            if m_label:
-                parts.append(f"当前{target_champ}:{m_label}")
-
-        return " | ".join(parts) if parts else "暂无足够历史数据"
+        return " | ".join(parts)
 
 
 @dataclass(slots=True)
@@ -211,7 +262,7 @@ class ChampSelectSnapshot:
     ally_bans: list[str] = field(default_factory=list)
     enemy_bans: list[str] = field(default_factory=list)
     preferred_pool: list[str] = field(default_factory=list)
-    mastery_pool: list[str] = field(default_factory=list)
+    recent_pool: list[str] = field(default_factory=list)
     my_preferred_positions: list[str] = field(default_factory=list)
     my_is_autofilled: bool = False
     my_profile: PlayerProfile | None = None
@@ -303,7 +354,7 @@ class ChampSelectSnapshot:
             "enemies": [_fmt_slot(s) for s in self.enemy_slots],
             "bans": sorted(set(self.ally_bans + self.enemy_bans)),
             "preferred_pool": self.preferred_pool[:12],
-            "mastery_pool": self.mastery_pool[:12],
+            "recent_ranked_pool": self.recent_pool[:12],
         }
 
 
@@ -355,55 +406,56 @@ def _extract_player_participant(game: dict[str, Any], puuid: str) -> dict[str, A
     return participants[0] if isinstance(participants[0], dict) else None
 
 
-def build_player_profile(
-    puuid: str,
-    masteries: list[dict[str, Any]] | None,
-    match_history: dict[str, Any] | None,
-    champ_map: dict[int, str],
-    *,
-    history_hidden: bool = False,
-) -> PlayerProfile:
-    """Build a compact PlayerProfile from official LCU mastery & match-history JSON."""
-    mastery_by_champ: dict[str, tuple[int, int]] = {}
-    top_mastery: list[tuple[str, int, int]] = []
-    if isinstance(masteries, list):
-        sorted_m = sorted(
-            (m for m in masteries if isinstance(m, dict)),
-            key=lambda m: int(m.get("championPoints", 0)),
-            reverse=True,
-        )
-        for m in sorted_m:
-            cid = int(m.get("championId", 0))
-            name = champ_map.get(cid, "")
-            if not name:
-                continue
-            lv = int(m.get("championLevel", 0))
-            pts = int(m.get("championPoints", 0))
-            mastery_by_champ[name] = (lv, pts)
-            if len(top_mastery) < 6:
-                top_mastery.append((name, lv, pts))
-
-    pos_games: Counter[str] = Counter()
-    pos_wins: Counter[str] = Counter()
-    recent_games = 0
-    recent_wins = 0
-
-    raw_games: list[dict[str, Any]] = []
+def _extract_raw_games(match_history: dict[str, Any] | list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if isinstance(match_history, list):
+        return [g for g in match_history if isinstance(g, dict)]
     if isinstance(match_history, dict):
         games_obj = match_history.get("games")
         if isinstance(games_obj, dict) and isinstance(games_obj.get("games"), list):
-            raw_games = [g for g in games_obj["games"] if isinstance(g, dict)]
-        elif isinstance(games_obj, list):
-            raw_games = [g for g in games_obj if isinstance(g, dict)]
+            return [g for g in games_obj["games"] if isinstance(g, dict)]
+        if isinstance(games_obj, list):
+            return [g for g in games_obj if isinstance(g, dict)]
+    return []
 
+
+def _is_valid_soloq_game(game: dict[str, Any]) -> bool:
+    """Return True if game is a valid non-remake Ranked Solo/Duo (queueId == 420) match."""
+    duration = int(game.get("gameDuration", 0))
+    if 0 < duration < 240:
+        return False
+    queue_id = int(game.get("queueId", 0))
+    return queue_id == RANKED_SOLO_QUEUE_ID
+
+
+def build_player_profile(
+    puuid: str,
+    match_history: dict[str, Any] | list[dict[str, Any]] | None,
+    champ_map: dict[int, str],
+    *,
+    max_games: int = 10,
+    history_hidden: bool = False,
+) -> PlayerProfile:
+    """Build a compact PlayerProfile from official LCU recent Ranked Solo/Duo match history."""
+    pos_games: Counter[str] = Counter()
+    pos_wins: Counter[str] = Counter()
+    # champion_name -> [games, wins, kills, deaths, assists]
+    champ_acc: dict[str, list[int]] = {}
+    recent_games = 0
+    recent_wins = 0
+    recent_kills = 0
+    recent_deaths = 0
+    recent_assists = 0
+    results: list[bool] = []
+
+    raw_games = _extract_raw_games(match_history)
+    if any(int(g.get("gameCreation", 0)) > 0 for g in raw_games):
+        raw_games = sorted(raw_games, key=lambda g: int(g.get("gameCreation", 0)), reverse=True)
+
+    limit = max(1, int(max_games))
     for g in raw_games:
-        # Ignore remakes (< 4 min) and non-Summoner's Rift modes (e.g. ARAM / Arena)
-        duration = int(g.get("gameDuration", 0))
-        if duration > 0 and duration < 240:
-            continue
-        mode = str(g.get("gameMode", "")).upper()
-        map_id = int(g.get("mapId", 0))
-        if mode and mode != "CLASSIC" and map_id != 11:
+        if recent_games >= limit:
+            break
+        if not _is_valid_soloq_game(g):
             continue
 
         part = _extract_player_participant(g, puuid)
@@ -412,26 +464,77 @@ def build_player_profile(
         pos = _infer_match_position(part)
         stats = part.get("stats") if isinstance(part.get("stats"), dict) else {}
         won = bool(stats.get("win", False))
+        kills = int(stats.get("kills", 0))
+        deaths = int(stats.get("deaths", 0))
+        assists = int(stats.get("assists", 0))
+
         recent_games += 1
         if won:
             recent_wins += 1
+        recent_kills += kills
+        recent_deaths += deaths
+        recent_assists += assists
+        results.append(won)
+
         if pos:
             pos_games[pos] += 1
             if won:
                 pos_wins[pos] += 1
 
+        cid = int(part.get("championId", 0))
+        champ_name = champ_map.get(cid, "") if cid > 0 else ""
+        if champ_name:
+            acc = champ_acc.setdefault(champ_name, [0, 0, 0, 0, 0])
+            acc[0] += 1
+            if won:
+                acc[1] += 1
+            acc[2] += kills
+            acc[3] += deaths
+            acc[4] += assists
+
+    streak_type = ""
+    streak_count = 0
+    if results:
+        first = results[0]
+        streak_type = "win" if first else "loss"
+        for res in results:
+            if res == first:
+                streak_count += 1
+            else:
+                break
+
     recent_positions = [
         PositionStat(position=pos, games=cnt, wins=pos_wins[pos])
         for pos, cnt in pos_games.most_common()
     ]
+    recent_champions = sorted(
+        (
+            ChampionStat(
+                champion=name,
+                games=acc[0],
+                wins=acc[1],
+                kills=acc[2],
+                deaths=acc[3],
+                assists=acc[4],
+            )
+            for name, acc in champ_acc.items()
+        ),
+        key=lambda c: (-c.games, -c.winrate_pct, -c.kda, c.champion),
+    )
+    champion_stats = {c.champion: c for c in recent_champions}
 
     return PlayerProfile(
         puuid=puuid,
-        top_mastery=top_mastery,
-        mastery_by_champ=mastery_by_champ,
         recent_positions=recent_positions,
+        recent_champions=recent_champions,
+        champion_stats=champion_stats,
         recent_games=recent_games,
         recent_wins=recent_wins,
+        recent_kills=recent_kills,
+        recent_deaths=recent_deaths,
+        recent_assists=recent_assists,
+        streak_type=streak_type,
+        streak_count=streak_count,
         history_hidden=history_hidden or (match_history is not None and not raw_games),
     )
 
@@ -440,7 +543,7 @@ def parse_champ_select_session(
     raw_session: dict[str, Any],
     champ_map: dict[int, str],
     preferred_pool: list[str] | None = None,
-    mastery_pool: list[str] | None = None,
+    recent_pool: list[str] | None = None,
     profiles: dict[str, PlayerProfile] | None = None,
     preferred_positions: list[str] | None = None,
     local_puuid: str = "",
@@ -537,6 +640,10 @@ def parse_champ_select_session(
     if not ally_ban_ids and not enemy_ban_ids and ban_ids:
         enemy_ban_ids = ban_ids
 
+    resolved_recent_pool = list(recent_pool or [])
+    if not resolved_recent_pool and my_profile is not None:
+        resolved_recent_pool = my_profile.recent_champion_pool(limit=12)
+
     return ChampSelectSnapshot(
         timer_phase=timer_phase,
         local_cell_id=local_cell_id,
@@ -550,7 +657,7 @@ def parse_champ_select_session(
         ally_bans=[_champ_name(c) for c in ally_ban_ids if _champ_name(c)],
         enemy_bans=[_champ_name(c) for c in enemy_ban_ids if _champ_name(c)],
         preferred_pool=list(preferred_pool or []),
-        mastery_pool=list(mastery_pool or []),
+        recent_pool=resolved_recent_pool,
         my_preferred_positions=resolved_pref_positions,
         my_is_autofilled=my_is_autofilled,
         my_profile=my_profile,
@@ -793,7 +900,6 @@ class LcuClient:
         self._conn_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._champ_map: dict[int, str] = {}
-        self._mastery_pool: list[str] = []
         self._local_puuid: str = ""
         self._profile_cache: dict[str, tuple[float, PlayerProfile]] = {}
 
@@ -840,6 +946,7 @@ class LcuClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        timeout: float | None = None,
         disconnect_on_error: bool = True,
     ) -> tuple[int, Any | None]:
         if not self._ensure_connected():
@@ -848,7 +955,10 @@ class LcuClient:
         if client is None:
             return 0, None
         try:
-            resp = client.get(path, params=params)
+            if timeout is not None:
+                resp = client.get(path, params=params, timeout=timeout)
+            else:
+                resp = client.get(path, params=params)
             if resp.status_code == 200:
                 return 200, resp.json()
             if disconnect_on_error and resp.status_code in {401, 403}:
@@ -880,19 +990,47 @@ class LcuClient:
                 if _is_valid_puuid(puuid):
                     self._local_puuid = puuid
 
-        if not self._mastery_pool and self._champ_map:
-            masteries = self._get_json("/lol-champion-mastery/v1/local-player/champion-mastery")
-            if isinstance(masteries, list):
-                sorted_m = sorted(
-                    masteries,
-                    key=lambda m: int(m.get("championPoints", 0)),
-                    reverse=True,
+    def _fetch_ranked_history_games(
+        self,
+        puuid: str,
+        target_games: int,
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        """Paginate official LCU match history until enough Ranked Solo/Duo games are collected."""
+        collected: list[dict[str, Any]] = []
+        valid_soloq_count = 0
+        got_any_page = False
+
+        for page in range(_MATCH_HISTORY_MAX_PAGES):
+            beg = page * _MATCH_HISTORY_PAGE_SIZE
+            end = beg + _MATCH_HISTORY_PAGE_SIZE - 1
+            h_status, history = self._get_json_with_status(
+                f"/lol-match-history/v1/products/lol/{puuid}/matches",
+                params={"begIndex": beg, "endIndex": end},
+                timeout=_MATCH_HISTORY_TIMEOUT_SEC,
+                disconnect_on_error=False,
+            )
+            if page == 0 and h_status in {403, 404}:
+                return [], True, True
+            if h_status != 200 or not isinstance(history, dict):
+                logger.debug(
+                    "LCU match history page %d failed for %s (status=%d)",
+                    page,
+                    puuid[:8],
+                    h_status,
                 )
-                self._mastery_pool = [
-                    self._champ_map[int(m.get("championId", 0))]
-                    for m in sorted_m[:15]
-                    if int(m.get("championId", 0)) in self._champ_map
-                ]
+                break
+
+            got_any_page = True
+            page_games = _extract_raw_games(history)
+            if not page_games:
+                break
+
+            collected.extend(page_games)
+            valid_soloq_count += sum(1 for g in page_games if _is_valid_soloq_game(g))
+            if valid_soloq_count >= target_games or len(page_games) < _MATCH_HISTORY_PAGE_SIZE:
+                break
+
+        return collected, False, got_any_page
 
     def _fetch_player_profile(self, puuid: str) -> PlayerProfile | None:
         if not _is_valid_puuid(puuid) or not self._champ_map:
@@ -904,26 +1042,16 @@ class LcuClient:
             if cached is not None and (now - cached[0]) < _PROFILE_CACHE_TTL_SEC:
                 return cached[1]
 
-        m_status, masteries = self._get_json_with_status(
-            f"/lol-champion-mastery/v1/{puuid}/champion-mastery",
-            disconnect_on_error=False,
-        )
-        count = max(1, min(20, int(self._cfg.teammate_recent_matches)))
-        h_status, history = self._get_json_with_status(
-            f"/lol-match-history/v1/products/lol/{puuid}/matches",
-            params={"begIndex": 0, "endIndex": count - 1},
-            disconnect_on_error=False,
-        )
-
-        if m_status == 0 and h_status == 0:
+        target_games = max(1, min(20, int(self._cfg.teammate_recent_matches)))
+        raw_games, history_hidden, ok = self._fetch_ranked_history_games(puuid, target_games)
+        if not ok:
             return None
 
-        history_hidden = h_status in {403, 404}
         profile = build_player_profile(
             puuid=puuid,
-            masteries=masteries if isinstance(masteries, list) else None,
-            match_history=history if isinstance(history, dict) else None,
+            match_history=raw_games if not history_hidden else None,
             champ_map=self._champ_map,
+            max_games=target_games,
             history_hidden=history_hidden,
         )
         with self._cache_lock:
@@ -953,7 +1081,7 @@ class LcuClient:
             futures = {pool.submit(self._fetch_player_profile, p): p for p in to_fetch}
             for fut, p in futures.items():
                 try:
-                    prof = fut.result(timeout=4.0)
+                    prof = fut.result(timeout=12.0)
                     if prof is not None:
                         results[p] = prof
                 except Exception as exc:
@@ -977,20 +1105,23 @@ class LcuClient:
             self._load_static_caches()
 
         profiles: dict[str, PlayerProfile] = {}
-        if self._cfg.analyze_teammates and self._champ_map:
+        if self._champ_map:
             local_cell_id = int(raw_session.get("localPlayerCellId", -1))
             visible_puuids: list[str] = []
-            for member in raw_session.get("myTeam", []):
-                if not isinstance(member, dict):
-                    continue
-                cell_id = int(member.get("cellId", -1))
-                is_local = cell_id == local_cell_id
-                visibility = str(member.get("nameVisibilityType", "")).strip().upper()
-                puuid = str(member.get("puuid", "")).strip()
-                if is_local and not _is_valid_puuid(puuid):
-                    puuid = self._local_puuid
-                if (is_local or visibility != "HIDDEN") and _is_valid_puuid(puuid):
-                    visible_puuids.append(puuid)
+            if self._cfg.analyze_teammates:
+                for member in raw_session.get("myTeam", []):
+                    if not isinstance(member, dict):
+                        continue
+                    cell_id = int(member.get("cellId", -1))
+                    is_local = cell_id == local_cell_id
+                    visibility = str(member.get("nameVisibilityType", "")).strip().upper()
+                    puuid = str(member.get("puuid", "")).strip()
+                    if is_local and not _is_valid_puuid(puuid):
+                        puuid = self._local_puuid
+                    if (is_local or visibility != "HIDDEN") and _is_valid_puuid(puuid):
+                        visible_puuids.append(puuid)
+            elif not self._cfg.preferred_champions and _is_valid_puuid(self._local_puuid):
+                visible_puuids.append(self._local_puuid)
             if visible_puuids:
                 profiles = self._fetch_profiles_batch(visible_puuids)
 
@@ -998,14 +1129,13 @@ class LcuClient:
             raw_session=raw_session,
             champ_map=self._champ_map,
             preferred_pool=self._cfg.preferred_champions,
-            mastery_pool=self._mastery_pool,
             profiles=profiles,
             preferred_positions=self._cfg.preferred_positions,
             local_puuid=self._local_puuid,
         )
 
     def fetch_in_game_lineup_profiles(self) -> dict[str, list[str]] | None:
-        """Fetch official 10-player mastery & recent role profiles once gameflow enters GameStart/InProgress."""
+        """Fetch official 10-player recent Ranked Solo/Duo profiles once gameflow enters GameStart/InProgress."""
         if not self._cfg.enabled or not self._cfg.analyze_teammates:
             return None
         if not self._champ_map or not self._local_puuid:

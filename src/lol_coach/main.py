@@ -29,6 +29,7 @@ from lol_coach.collector import (
 from lol_coach.config import AppConfig, load_config
 from lol_coach.lcu_client import (
     ChampSelectSnapshot,
+    ChampionStat,
     LcuClient,
     PlayerProfile,
     PositionStat,
@@ -505,7 +506,7 @@ class LiveCoachRunner:
                 if self._in_game_lineup_profiles:
                     self._archive.record_lineup_profiles(self._in_game_lineup_profiles)
                     logger.info(
-                        "Loaded official 10-player mastery & role profiles (allies=%d, enemies=%d).",
+                        "Loaded official 10-player recent SoloQ profiles (allies=%d, enemies=%d).",
                         len(self._in_game_lineup_profiles.get("allies", [])),
                         len(self._in_game_lineup_profiles.get("enemies", [])),
                     )
@@ -730,26 +731,50 @@ def _sample_mock_champ_select(finalized: bool = False) -> ChampSelectSnapshot:
     mock_profiles = {
         "local-mid-puuid": PlayerProfile(
             puuid="local-mid-puuid",
-            top_mastery=[("阿狸", 12, 215000), ("辛德拉", 8, 118000), ("李青", 7, 92000)],
-            mastery_by_champ={"阿狸": (12, 215000), "辛德拉": (8, 118000), "李青": (7, 92000)},
-            recent_positions=[PositionStat("middle", 12, 8), PositionStat("jungle", 5, 3)],
-            recent_games=17,
-            recent_wins=11,
+            recent_positions=[PositionStat("middle", 7, 5), PositionStat("jungle", 3, 2)],
+            recent_champions=[
+                ChampionStat("阿狸", 5, 4, kills=35, deaths=12, assists=40),
+                ChampionStat("辛德拉", 3, 2, kills=20, deaths=9, assists=21),
+                ChampionStat("李青", 2, 1, kills=11, deaths=8, assists=17),
+            ],
+            champion_stats={
+                "阿狸": ChampionStat("阿狸", 5, 4, kills=35, deaths=12, assists=40),
+                "辛德拉": ChampionStat("辛德拉", 3, 2, kills=20, deaths=9, assists=21),
+                "李青": ChampionStat("李青", 2, 1, kills=11, deaths=8, assists=17),
+            },
+            recent_games=10,
+            recent_wins=7,
+            recent_kills=66,
+            recent_deaths=29,
+            recent_assists=78,
+            streak_type="win",
+            streak_count=3,
         ),
         "duo-jg-puuid": PlayerProfile(
             puuid="duo-jg-puuid",
-            top_mastery=[("奥莉安娜", 10, 165000), ("辛德拉", 8, 102000), ("佛耶戈", 4, 18000)],
-            mastery_by_champ={"奥莉安娜": (10, 165000), "辛德拉": (8, 102000), "佛耶戈": (4, 18000)},
-            recent_positions=[PositionStat("middle", 14, 9), PositionStat("top", 4, 2)],
-            recent_games=18,
-            recent_wins=11,
+            recent_positions=[PositionStat("middle", 7, 5), PositionStat("top", 3, 1)],
+            recent_champions=[
+                ChampionStat("奥莉安娜", 5, 4, kills=28, deaths=11, assists=42),
+                ChampionStat("辛德拉", 3, 2, kills=18, deaths=10, assists=19),
+            ],
+            champion_stats={
+                "奥莉安娜": ChampionStat("奥莉安娜", 5, 4, kills=28, deaths=11, assists=42),
+                "辛德拉": ChampionStat("辛德拉", 3, 2, kills=18, deaths=10, assists=19),
+            },
+            recent_games=10,
+            recent_wins=6,
+            recent_kills=52,
+            recent_deaths=30,
+            recent_assists=71,
+            streak_type="loss",
+            streak_count=2,
         ),
     }
     return parse_champ_select_session(
         raw_session=raw,
         champ_map=champ_map,
         preferred_pool=["阿狸", "辛德拉", "奥莉安娜", "岩雀"],
-        mastery_pool=["阿狸", "辛德拉", "维克托"],
+        recent_pool=["阿狸", "辛德拉", "维克托"],
         profiles=mock_profiles,
         local_puuid="local-mid-puuid",
     )
