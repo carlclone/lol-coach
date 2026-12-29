@@ -690,12 +690,13 @@ def parse_gameflow_lineup(
             if not isinstance(m, dict):
                 continue
             puuid = str(m.get("puuid", "")).strip()
-            if not _is_valid_puuid(puuid):
+            valid_puuid = _is_valid_puuid(puuid)
+            cid = int(m.get("championId", 0)) or (sel_by_puuid.get(puuid, 0) if valid_puuid else 0)
+            if not valid_puuid and cid <= 0:
                 continue
-            cid = int(m.get("championId", 0)) or sel_by_puuid.get(puuid, 0)
             champ = champ_map.get(cid, f"Hero#{cid}") if cid > 0 else ""
             pos = str(m.get("selectedPosition", "")).strip()
-            out.append({"puuid": puuid, "champion": champ, "position": pos})
+            out.append({"puuid": puuid if valid_puuid else "", "champion": champ, "position": pos})
         return out
 
     team_one = _pack_team(game_data.get("teamOne"))
@@ -940,6 +941,7 @@ class LcuClient:
                 self._client = None
             self._port = None
             self._token = None
+            self._local_puuid = ""
 
     def _get_json_with_status(
         self,
@@ -1148,8 +1150,8 @@ class LcuClient:
         if not allies_raw and not enemies_raw:
             return None
 
-        all_puuids = [m["puuid"] for m in allies_raw + enemies_raw]
-        profiles = self._fetch_profiles_batch(all_puuids)
+        all_puuids = [m["puuid"] for m in allies_raw + enemies_raw if m["puuid"]]
+        profiles = self._fetch_profiles_batch(all_puuids) if all_puuids else {}
         if not profiles:
             return None
 
@@ -1158,8 +1160,8 @@ class LcuClient:
             for m in members:
                 pos = _normalize_pos(m["position"]) if m["position"] else "未知"
                 champ = m["champion"] or "未知英雄"
-                tag = "(我)" if m["puuid"] == self._local_puuid else ""
-                prof = profiles.get(m["puuid"])
+                tag = "(我)" if (m["puuid"] and m["puuid"] == self._local_puuid) else ""
+                prof = profiles.get(m["puuid"]) if m["puuid"] else None
                 summary = (
                     prof.to_compact_summary(assigned_pos=m["position"], target_champ=m["champion"])
                     if prof is not None

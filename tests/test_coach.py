@@ -65,6 +65,7 @@ def test_load_default_config_for_1680x1050_and_proxy() -> None:
     assert cfg.overlay.plan_button_enabled is True
     assert cfg.trigger.plan_hotkey == "f7"
     assert cfg.trigger.objective_lead_sec == 55
+    assert cfg.trigger.max_auto_latency_sec == 16.0
     assert cfg.agy.model == "gemini-4-hydrogen-low"
     assert cfg.agy.timeout_sec == 25.0
     assert cfg.agy.max_turns_per_session == 8
@@ -77,7 +78,10 @@ def test_load_default_config_for_1680x1050_and_proxy() -> None:
     assert cfg.pregame.teammate_recent_matches == 10
     assert cfg.archive.enabled is True
     assert cfg.archive.archive_frames is True
+    assert cfg.archive.keep_dodged_drafts is False
     assert cfg.archive.matches_dir.name == "matches"
+    assert cfg.logging.logs_dir.name == "logs"
+    assert cfg.logging.backup_count == 3
     assert cfg.ui.host == "127.0.0.1"
     assert cfg.ui.port == 8765
     assert cfg.ui.auto_open_browser is True
@@ -1694,6 +1698,115 @@ def test_archive_finish_match_uses_fallback_result_when_disconnected(tmp_path: P
     record = load_archived_match(tmp_path / "matches", out_dir.name)
     assert record is not None
     assert record["result"] == "Lose"
+
+
+def test_setup_logging_creates_rotating_app_and_error_logs(tmp_path: Path) -> None:
+    import logging
+    from lol_coach.logging_utils import setup_logging
+
+    log_dir = tmp_path / "logs"
+    setup_logging(log_dir=log_dir, max_bytes=1200, backup_count=2)
+    try:
+        test_logger = logging.getLogger("lol_coach.test_rotation")
+        test_logger.info("info_only_marker")
+        for i in range(40):
+            test_logger.warning("warn_marker_%02d %s", i, "x" * 60)
+        test_logger.error("error_marker_final")
+    finally:
+        # Flush and detach test file handlers so tmp_path cleans up cleanly on Windows
+        setup_logging(log_dir=None)
+
+    app_log = (log_dir / "app.log").read_text(encoding="utf-8")
+    err_log = (log_dir / "error.log").read_text(encoding="utf-8")
+    assert "error_marker_final" in app_log
+    assert "error_marker_final" in err_log
+    assert "info_only_marker" not in err_log
+    assert (log_dir / "error.log.1").exists()
+
+
+def test_lcu_disconnect_clears_local_puuid_and_keeps_hidden_puuid_lineup() -> None:
+    client = LcuClient(PreGameConfig())
+    client._local_puuid = "old-account-puuid-12345"
+    client._disconnect()
+    assert client._local_puuid == ""
+
+    raw_session = {
+        "gameData": {
+            "teamOne": [
+                {"puuid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "championId": 103, "selectedPosition": "MIDDLE"},
+            ],
+            "teamTwo": [
+                {"puuid": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "championId": 64, "selectedPosition": "JUNGLE"},
+                {"puuid": "", "championId": 76, "selectedPosition": "TOP"},
+            ],
+        }
+    }
+    champ_map = {103: "阿狸", 64: "盲僧", 76: "狂野女猎手"}
+    allies, enemies = parse_gameflow_lineup(raw_session, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", champ_map)
+    assert len(allies) == 1
+    assert len(enemies) == 2
+    assert enemies[1]["champion"] == "狂野女猎手"
+    assert enemies[1]["puuid"] == ""
+
+
+def test_archive_heals_unknown_player_records_stale_reason_and_drops_dodged_draft(tmp_path: Path) -> None:
+    matches_dir = tmp_path / "matches"
+
+    # 1. Dodged draft removed when keep_dodged_drafts=False
+    mgr_drop = MatchArchiveManager(
+        ArchiveConfig(enabled=True, matches_dir=matches_dir, archive_frames=False, keep_dodged_drafts=False),
+        AgyConfig(model="gemini-4-hydrogen-low"),
+    )
+    mgr_drop.record_champ_pick(
+        _sample_mock_champ_select(finalized=False),
+        ChampPickAdvice(draft_summary="秒退局", recommendations=[ChampRecommendation("阿狸", "稳")]),
+    )
+    assert mgr_drop.current_match_dir is not None and mgr_drop.current_match_dir.exists()
+    dropped_dir = mgr_drop.current_match_dir
+    assert mgr_drop.finish_pregame_only("phase:Lobby") is None
+    assert not dropped_dir.exists()
+
+    # 2. Unknown initial snapshot self-heals on valid snapshot + stale_reason persists
+    mgr = MatchArchiveManager(
+        ArchiveConfig(enabled=True, matches_dir=matches_dir, archive_frames=False, keep_dodged_drafts=False),
+        AgyConfig(model="gemini-4-hydrogen-low"),
+    )
+    raw_unk = _sample_mock_raw_game_data()
+    raw_unk["activePlayer"]["summonerName"] = ""
+    raw_unk["allPlayers"] = []
+    snap_unk = parse_all_game_data(raw_unk, TriggerConfig())
+    assert snap_unk.active_champion == "Unknown"
+
+    unk_dir = mgr.start_live_match(snap_unk)
+    assert unk_dir is not None and "Unknown" in unk_dir.name
+
+    snap_ok = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+    mgr.update_latest_snapshot(snap_ok)
+    assert mgr.current_match_dir is not None and "Ahri" in mgr.current_match_dir.name
+
+    stale_dec = CoachDecision(
+        should_notify=False,
+        urgency="medium",
+        next_objective="小龙 0:40",
+        direction="先推中线再占河道",
+        reason="耗时过长被抑制",
+        duration_sec=17.5,
+    )
+    mgr.record_analysis(
+        snapshot=snap_ok,
+        trigger_reason="小龙刷新预警",
+        decision=stale_dec,
+        screen_path=None,
+        stale_reason="分析耗时过长(17.5s>16s)",
+    )
+    out_dir = mgr.finish_match(end_reason="game_end", final_snapshot=snap_ok)
+    assert out_dir is not None
+    detail = load_archived_match(matches_dir, out_dir.name)
+    assert detail is not None
+    assert detail["player"]["champion"] == "Ahri"
+    assert detail["analyses"][0]["stale_reason"] == "分析耗时过长(17.5s>16s)"
+    assert "已拦截(分析耗时过长(17.5s>16s))" in detail["report_md"]
+
 
 
 

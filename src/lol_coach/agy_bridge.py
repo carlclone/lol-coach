@@ -274,7 +274,15 @@ class _StreamJsonProcess:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                logger.warning("agy turn timed out after %.1fs; restarting session.", timeout)
+                stderr_tail = " | ".join(self._stderr_tail[-5:])
+                if stderr_tail:
+                    logger.warning(
+                        "agy turn timed out after %.1fs; restarting session. stderr: %s",
+                        timeout,
+                        stderr_tail[:500],
+                    )
+                else:
+                    logger.warning("agy turn timed out after %.1fs; restarting session.", timeout)
                 self.close()
                 return {"status": "ERROR", "error": f"agy 响应超时({timeout:.0f}s)"}
             try:
@@ -871,7 +879,15 @@ class AgyCoachSession:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                logger.warning("agy turn timed out after %.1fs; restarting session.", timeout)
+                stderr_tail = " | ".join(self._stderr_tail[-5:])
+                if stderr_tail:
+                    logger.warning(
+                        "agy turn timed out after %.1fs; restarting session. stderr: %s",
+                        timeout,
+                        stderr_tail[:500],
+                    )
+                else:
+                    logger.warning("agy turn timed out after %.1fs; restarting session.", timeout)
                 self.close()
                 return {"status": "ERROR", "error": f"agy 响应超时({timeout:.0f}s)"}
             try:

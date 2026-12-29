@@ -89,6 +89,8 @@ min_cooldown_sec = 25.0
 periodic_fallback_sec = 60.0
 # Warn N seconds before Dragon / Herald / Baron spawns (fast 2-5s response leaves ~50s to prep wave & vision)
 objective_lead_sec = 55
+# Suppress automatic in-game callouts if inference latency exceeds this threshold (seconds)
+max_auto_latency_sec = 16.0
 # Manual instant callout hotkey (bypasses cooldown). Examples: "f8", "f9", "scroll_lock"
 hotkey = "f8"
 # Toggle the pre-game tactical briefing card on/off anytime during a match (empty to disable)
@@ -113,6 +115,14 @@ enabled = true
 matches_dir = "runtime/matches"
 # Copy every analysis screenshot into the match's own frames/ folder so it won't be overwritten
 archive_frames = true
+# Remove empty draft-only folders when Champ Select is dodged before entering a match
+keep_dodged_drafts = false
+
+[logging]
+# Rotating log directory: app.log (INFO+) and error.log (WARNING+/ERROR+)
+logs_dir = "runtime/logs"
+max_bytes = 5242880
+backup_count = 3
 
 [ui]
 # Local Web dashboard for browsing match history & controlling the live coach

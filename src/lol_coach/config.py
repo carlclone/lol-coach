@@ -80,6 +80,7 @@ class TriggerConfig:
     min_cooldown_sec: float = 25.0
     periodic_fallback_sec: float = 60.0
     objective_lead_sec: int = 55
+    max_auto_latency_sec: float = 16.0
     hotkey: str = "f8"
     plan_hotkey: str = "f7"
     first_dragon_sec: int = 300
@@ -102,6 +103,14 @@ class ArchiveConfig:
     enabled: bool = True
     matches_dir: Path = Path("runtime/matches")
     archive_frames: bool = True
+    keep_dodged_drafts: bool = True
+
+
+@dataclass(slots=True)
+class LoggingConfig:
+    logs_dir: Path = Path("runtime/logs")
+    max_bytes: int = 5 * 1024 * 1024
+    backup_count: int = 3
 
 
 @dataclass(slots=True)
@@ -123,6 +132,7 @@ class AppConfig:
     live_api: LiveApiConfig
     archive: ArchiveConfig
     ui: UiConfig = field(default_factory=UiConfig)
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
     config_path: Path | None = None
 
 
@@ -182,6 +192,9 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     matches_dir = _resolve_path(root_dir, archive_raw.pop("matches_dir", "runtime/matches"))
     archive = ArchiveConfig(matches_dir=matches_dir, **archive_raw)
     ui = UiConfig(**raw.get("ui", {}))
+    logging_raw = dict(raw.get("logging", {}))
+    logs_dir = _resolve_path(root_dir, logging_raw.pop("logs_dir", "runtime/logs"))
+    logging_cfg = LoggingConfig(logs_dir=logs_dir, **logging_raw)
 
     return AppConfig(
         root_dir=root_dir,
@@ -194,6 +207,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         live_api=live_api,
         archive=archive,
         ui=ui,
+        logging=logging_cfg,
         config_path=cfg_file if cfg_file.exists() else None,
     )
 

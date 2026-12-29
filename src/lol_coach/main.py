@@ -36,6 +36,7 @@ from lol_coach.lcu_client import (
     PositionStat,
     parse_champ_select_session,
 )
+from lol_coach.logging_utils import setup_logging
 from lol_coach.matchup_stats import MatchupStatsProvider
 from lol_coach.overlay import ClickThroughOverlay
 from lol_coach.trigger import EventTrigger
@@ -48,15 +49,23 @@ from lol_coach.vision import (
 logger = logging.getLogger("lol_coach")
 
 
-def _setup_logging(verbose: bool) -> None:
-    level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        datefmt="%H:%M:%S",
+def _setup_logging(
+    verbose: bool,
+    cfg: AppConfig | None = None,
+    *,
+    is_web_ui: bool = False,
+) -> None:
+    log_dir = cfg.logging.logs_dir if cfg is not None else None
+    max_bytes = cfg.logging.max_bytes if cfg is not None else 5 * 1024 * 1024
+    backup_count = cfg.logging.backup_count if cfg is not None else 3
+    setup_logging(
+        log_dir=log_dir,
+        verbose=verbose,
+        app_filename="web_ui.log" if is_web_ui else "app.log",
+        error_filename="web_ui_error.log" if is_web_ui else "error.log",
+        max_bytes=max_bytes,
+        backup_count=backup_count,
     )
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def _match_hotkey(key: keyboard.Key | keyboard.KeyCode | None, target_name: str) -> bool:
@@ -536,7 +545,7 @@ class LiveCoachRunner:
                 # Guard against transient incomplete Live API snapshots during loading screen
                 if (
                     (not snap.active_champion or snap.active_champion == "Unknown")
-                    and snap.game_time < 5.0
+                    and snap.game_time < 30.0
                 ):
                     self._stop_event.wait(self._cfg.trigger.poll_interval_sec)
                     continue
@@ -582,6 +591,12 @@ class LiveCoachRunner:
                         duration_sec=5.0,
                     )
 
+            if (
+                (not self._last_live_champion or self._last_live_champion == "Unknown")
+                and snap.active_champion
+                and snap.active_champion != "Unknown"
+            ):
+                self._last_live_champion = snap.active_champion
             self._archive.update_latest_snapshot(snap)
 
             if snap.game_ended:
@@ -673,6 +688,7 @@ class LiveCoachRunner:
                         coach_decision,
                         decision_trigger.reason,
                         is_manual=decision_trigger.is_manual,
+                        max_auto_latency_sec=self._cfg.trigger.max_auto_latency_sec,
                     )
                     if stale_reason:
                         logger.info(
@@ -691,6 +707,7 @@ class LiveCoachRunner:
                     screen_path=screen_path,
                     is_opening=decision_trigger.is_opening,
                     is_manual=decision_trigger.is_manual,
+                    stale_reason=stale_reason,
                 )
 
                 if coach_decision.raw_error:
@@ -1342,10 +1359,9 @@ def cli(argv: list[str] | None = None) -> int:
     p_pre.add_argument("--no-overlay", action="store_true", help="Skip overlay popup in mock mode")
 
     args = parser.parse_args(argv)
-    _setup_logging(args.verbose)
     cfg = load_config(args.config)
-
     cmd = args.command or "run"
+    _setup_logging(args.verbose, cfg, is_web_ui=(cmd == "ui"))
     if cmd == "run":
         return _cmd_run(cfg, watch_stdin=bool(getattr(args, "watch_stdin", False)))
     if cmd == "ui":

@@ -340,7 +340,11 @@ def render_match_markdown(record: dict[str, Any]) -> str:
                 title = err[:60]
             else:
                 urg = _URGENCY_LABELS.get(str(dec.get("urgency", "medium")), "常规")
-                notify_tag = "已提示" if dec.get("should_notify") else "静默未弹窗"
+                stale_reason = str(item.get("stale_reason", "")).strip()
+                if stale_reason:
+                    notify_tag = f"已拦截({stale_reason})"
+                else:
+                    notify_tag = "已提示" if dec.get("should_notify") else "静默未弹窗"
                 badge = f"{urg} · {notify_tag}"
                 title = dec.get("direction") or "无新方向提示"
 
@@ -364,6 +368,8 @@ def render_match_markdown(record: dict[str, Any]) -> str:
             if err:
                 lines.append(f"- **错误信息**：`{err}`")
             else:
+                if item.get("stale_reason"):
+                    lines.append(f"- **拦截原因**：{item['stale_reason']}")
                 if dec.get("direction"):
                     lines.append(f"- **建议方向**：{dec['direction']}")
                 if dec.get("reason"):
@@ -701,12 +707,43 @@ class MatchArchiveManager:
             self._try_rename_dir_locked(snapshot.active_champion, snapshot.game_mode)
             return self._flush_locked()
 
+    def _maybe_heal_player_locked(self, snapshot: GameSnapshot) -> bool:
+        """Backfill player metadata and rename archive dir if initial snapshot had Unknown champion."""
+        if self._record is None:
+            return False
+        if not snapshot.active_champion or snapshot.active_champion == "Unknown":
+            return False
+        player = self._record.get("player") or {}
+        cur_champ = str(player.get("champion") or "").strip()
+        if cur_champ and cur_champ != "Unknown":
+            return False
+
+        self._record["player"] = {
+            "name": snapshot.active_name,
+            "champion": snapshot.active_champion,
+            "position": snapshot.active_position,
+            "position_label": _normalize_pos(snapshot.active_position)
+            if snapshot.active_position
+            else player.get("position_label", ""),
+            "team": snapshot.active_team,
+            "side": "蓝方(左下)" if snapshot.active_team == "ORDER" else "红方(右上)",
+        }
+        opening = self._record.get("opening_lineup")
+        if isinstance(opening, dict):
+            opening_me = opening.get("me") or {}
+            if not opening_me.get("champion") or opening_me.get("champion") == "Unknown":
+                self._record["opening_lineup"] = _build_snapshot_summary(snapshot)
+        self._try_rename_dir_locked(snapshot.active_champion, snapshot.game_mode)
+        return True
+
     def update_latest_snapshot(self, snapshot: GameSnapshot) -> None:
         if not self._cfg.enabled:
             return
         with self._lock:
             if self._record is not None and self._has_live_started:
                 self._latest_snapshot = snapshot
+                if self._maybe_heal_player_locked(snapshot):
+                    self._flush_locked()
 
     def record_analysis(
         self,
@@ -717,6 +754,7 @@ class MatchArchiveManager:
         screen_path: Path | None,
         is_opening: bool = False,
         is_manual: bool = False,
+        stale_reason: str = "",
     ) -> Path | None:
         if not self._cfg.enabled:
             return None
@@ -731,6 +769,7 @@ class MatchArchiveManager:
 
             assert self._record is not None
             self._latest_snapshot = snapshot
+            self._maybe_heal_player_locked(snapshot)
             self._record["game"]["duration_sec"] = round(snapshot.game_time, 1)
             self._record["game"]["duration_text"] = format_game_time(snapshot.game_time)
 
@@ -747,6 +786,7 @@ class MatchArchiveManager:
                     "trigger_reason": trigger_reason,
                     "is_opening": is_opening,
                     "is_manual": is_manual,
+                    "stale_reason": stale_reason,
                     "screenshot": archived_frame,
                     "decision": {
                         "should_notify": decision.should_notify,
@@ -767,6 +807,13 @@ class MatchArchiveManager:
             return None
         with self._lock:
             if self._record is None or self._has_live_started:
+                return None
+            if not self._cfg.keep_dodged_drafts:
+                draft_dir = self._match_dir
+                if draft_dir is not None and draft_dir.exists():
+                    shutil.rmtree(draft_dir, ignore_errors=True)
+                    logger.info("Removed dodged draft-only archive (%s): %s", end_reason, draft_dir)
+                self._clear_locked()
                 return None
             self._record["status"] = "ended_in_champ_select"
             self._record["end_reason"] = end_reason
