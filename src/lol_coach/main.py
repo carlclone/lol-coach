@@ -203,6 +203,8 @@ class LiveCoachRunner:
         self._last_ban_count = 0
         self._ready_check_warmed = False
         self._pick_session_closed_for_stage2 = False
+        self._in_game = False
+        self._missed_polls = 0
         self._in_champ_select = False
         self._pick_gen = 0
         self._pick_lock = threading.Lock()
@@ -212,6 +214,8 @@ class LiveCoachRunner:
         self._last_live_champion: str = ""
         self._ready_check_warmed = False
         self._pick_session_closed_for_stage2 = False
+        self._in_game = False
+        self._missed_polls = 0
 
     def start_background(self) -> threading.Thread:
         self._start_hotkey_listener()
@@ -234,6 +238,7 @@ class LiveCoachRunner:
                 pass
         self._archive.finish_match(end_reason="interrupted")
         self._pregame_advisor.close()
+        self._matchup_stats.close()
         self._session.close()
         self._collector.close()
         self._lcu.close()
@@ -279,6 +284,8 @@ class LiveCoachRunner:
         self._last_ban_count = 0
         self._ready_check_warmed = False
         self._pick_session_closed_for_stage2 = False
+        self._in_game = False
+        self._missed_polls = 0
 
     def _record_pick_dispatch(self, draft: ChampSelectSnapshot, now: float) -> None:
         self._last_pick_fp = draft.pick_fingerprint()
@@ -503,8 +510,6 @@ class LiveCoachRunner:
                 ).start()
 
     def _run_loop(self) -> None:
-        in_game = False
-        missed_polls = 0
         logger.info(
             "Waiting for LoL Champ Select (LCU) or live match (%s) ...",
             self._cfg.live_api.url,
@@ -512,23 +517,31 @@ class LiveCoachRunner:
         self._overlay.show_status("LoL 宏观教练已就绪，监听选人阶段与对局中...", duration_sec=5.0)
 
         while not self._stop_event.is_set():
+            try:
+                self._run_loop_inner()
+            except Exception as exc:
+                logger.exception("Unexpected error in live coach loop; recovering: %s", exc)
+                self._stop_event.wait(1.0)
+
+    def _run_loop_inner(self) -> None:
+        while not self._stop_event.is_set():
             manual_now = self._manual_event.is_set()
             if manual_now:
                 self._manual_event.clear()
 
             snap = self._collector.fetch()
             if snap is None:
-                if in_game:
-                    missed_polls += 1
-                    if missed_polls >= 5:
+                if self._in_game:
+                    self._missed_polls += 1
+                    if self._missed_polls >= 5:
                         logger.info("Match ended or client closed. Resetting session.")
                         fallback_result = ""
                         if self._cfg.pregame.enabled:
                             fallback_result = self._lcu.fetch_latest_match_result(
                                 expected_champion=self._last_live_champion,
                             )
-                        in_game = False
-                        missed_polls = 0
+                        self._in_game = False
+                        self._missed_polls = 0
                         self._last_pick_fp = ""
                         self._last_plan_fp = ""
                         self._last_live_champion = ""
@@ -554,8 +567,8 @@ class LiveCoachRunner:
                     self._stop_event.wait(wait_sec)
                 continue
 
-            missed_polls = 0
-            if not in_game:
+            self._missed_polls = 0
+            if not self._in_game:
                 # Guard against transient incomplete Live API snapshots during loading screen
                 if (
                     (not snap.active_champion or snap.active_champion == "Unknown")
@@ -564,7 +577,7 @@ class LiveCoachRunner:
                     self._stop_event.wait(self._cfg.trigger.poll_interval_sec)
                     continue
 
-                in_game = True
+                self._in_game = True
                 self._last_live_champion = snap.active_champion
                 self._reset_pregame_tracking()
                 self._pregame_advisor.reset_pick_session()
@@ -615,7 +628,7 @@ class LiveCoachRunner:
 
             if snap.game_ended:
                 logger.info("GameEnd event received. Closing agy session.")
-                in_game = False
+                self._in_game = False
                 self._last_pick_fp = ""
                 self._last_plan_fp = ""
                 self._in_game_lineup_profiles = None

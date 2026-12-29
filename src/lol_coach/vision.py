@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 from pathlib import Path
 import time
 
@@ -8,6 +9,8 @@ import mss
 from PIL import Image, ImageDraw
 
 from lol_coach.config import CaptureConfig, DisplayConfig
+
+logger = logging.getLogger(__name__)
 
 
 def get_foreground_window_title() -> str:
@@ -61,12 +64,16 @@ class ScreenCapturer:
         if not force and self._cfg.only_when_lol_foreground and not is_lol_foreground():
             return None
 
-        img = self._capture_fullscreen()
-        ts_label = f"t{int(max(0, game_time_sec)):04d}_{int(time.time() * 1000) % 100000}"
-        out_path = self._frames_dir / f"screen_{ts_label}.jpg"
-        img.save(out_path, format="JPEG", quality=self._cfg.jpeg_quality, optimize=True)
-        self._prune_old_frames()
-        return out_path
+        try:
+            img = self._capture_fullscreen()
+            ts_label = f"t{int(max(0, game_time_sec)):04d}_{int(time.time() * 1000) % 100000}"
+            out_path = self._frames_dir / f"screen_{ts_label}.jpg"
+            img.save(out_path, format="JPEG", quality=self._cfg.jpeg_quality, optimize=True)
+            self._prune_old_frames()
+            return out_path
+        except Exception as exc:
+            logger.warning("Screen capture failed; continuing without frame: %s", exc)
+            return None
 
     def reset(self) -> None:
         pass

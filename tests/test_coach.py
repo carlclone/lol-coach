@@ -1931,6 +1931,20 @@ def test_session_preserves_warm_idle_process_and_defers_last_direction(tmp_path:
     assert session._last_direction == "推完中线占小龙视野"
 
 
+def test_screen_capturer_handles_capture_error_gracefully(tmp_path: Path) -> None:
+    from lol_coach.config import CaptureConfig, DisplayConfig
+    from lol_coach.vision import ScreenCapturer
+
+    capturer = ScreenCapturer(
+        DisplayConfig(),
+        CaptureConfig(only_when_lol_foreground=False),
+        tmp_path / "frames",
+    )
+    with patch.object(capturer, "_capture_fullscreen", side_effect=RuntimeError("GDI grab failed")):
+        assert capturer.capture_for_analysis(120.0, force=True) is None
+
+
+
 
 
 
