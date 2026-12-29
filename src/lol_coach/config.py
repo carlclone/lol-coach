@@ -84,8 +84,8 @@ class TriggerConfig:
     hotkey: str = "f8"
     plan_hotkey: str = "f7"
     first_dragon_sec: int = 300
-    first_grubs_sec: int = 360
-    first_herald_sec: int = 840
+    first_grubs_sec: int = 480
+    first_herald_sec: int = 900
     first_baron_sec: int = 1200
     dragon_respawn_sec: int = 300
     elder_respawn_sec: int = 360

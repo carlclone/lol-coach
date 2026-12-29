@@ -75,10 +75,11 @@ class EventTrigger:
         in_cooldown = elapsed < self._cfg.min_cooldown_sec
 
         # 2. High-priority objective spawn lead warnings (e.g. 50s before Dragon/Baron/Herald)
-        obj_reason = self._check_objective_warnings(snap)
-        if obj_reason and not in_cooldown:
-            self._last_trigger_game_time = snap.game_time
-            return TriggerDecision(should_analyze=True, reason=obj_reason)
+        if not in_cooldown:
+            obj_reason = self._check_objective_warnings(snap)
+            if obj_reason:
+                self._last_trigger_game_time = snap.game_time
+                return TriggerDecision(should_analyze=True, reason=obj_reason)
 
         # 3. High-impact live events (turret/inhib/epic monster kill)
         for ev in new_events:

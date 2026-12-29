@@ -66,6 +66,8 @@ def test_load_default_config_for_1680x1050_and_proxy() -> None:
     assert cfg.trigger.plan_hotkey == "f7"
     assert cfg.trigger.objective_lead_sec == 55
     assert cfg.trigger.max_auto_latency_sec == 16.0
+    assert cfg.trigger.first_grubs_sec == 480
+    assert cfg.trigger.first_herald_sec == 900
     assert cfg.agy.model == "gemini-4-hydrogen-low"
     assert cfg.agy.timeout_sec == 25.0
     assert cfg.agy.max_turns_per_session == 8
@@ -1806,6 +1808,84 @@ def test_archive_heals_unknown_player_records_stale_reason_and_drops_dodged_draf
     assert detail["player"]["champion"] == "Ahri"
     assert detail["analyses"][0]["stale_reason"] == "分析耗时过长(17.5s>16s)"
     assert "已拦截(分析耗时过长(17.5s>16s))" in detail["report_md"]
+
+
+def test_recent_events_translate_actors_and_structures_and_no_wrong_active_fallback() -> None:
+    raw = _sample_mock_raw_game_data()
+    enemy_mid = raw["allPlayers"][7]["riotId"].split("#", 1)[0]
+    raw["gameData"]["gameTime"] = 1150.0
+    raw["events"]["Events"].extend(
+        [
+            {
+                "EventID": 90,
+                "EventName": "ChampionKill",
+                "EventTime": 1120.0,
+                "KillerName": "MePlayer",
+                "VictimName": enemy_mid,
+            },
+            {
+                "EventID": 91,
+                "EventName": "TurretKilled",
+                "EventTime": 1130.0,
+                "TurretKilled": "Turret_TChaos_L1_P1_2220646803_0_1073742049",
+                "KillerName": "MePlayer",
+            },
+            {
+                "EventID": 92,
+                "EventName": "InhibKilled",
+                "EventTime": 1140.0,
+                "InhibKilled": "Inhib_TChaos_L2_P1_2351107073_0_1073741993",
+            },
+            {
+                "EventID": 93,
+                "EventName": "TurretKilled",
+                "EventTime": 1145.0,
+                "TurretKilled": "Turret_TChaos_L1_P5_342097928_0_1073741909",
+                "KillerName": "MePlayer",
+            },
+        ]
+    )
+    snap = parse_all_game_data(raw, TriggerConfig())
+    events = snap.to_compact_dict()["recent_events"]
+    assert any("己方Ahri 击杀 敌方" in e for e in events)
+    assert any("推塔: 敌方中路高地塔 (by 己方Ahri)" in e for e in events)
+    assert any("破水晶: 敌方上路水晶" in e for e in events)
+    assert any("推塔: 敌方门牙塔 (by 己方Ahri)" in e for e in events)
+
+    # Empty activePlayer IDs must NOT silently fall back to allPlayers[0]
+    raw_empty_active = _sample_mock_raw_game_data()
+    raw_empty_active["activePlayer"]["summonerName"] = ""
+    raw_empty_active["activePlayer"].pop("riotId", None)
+    raw_empty_active["activePlayer"].pop("riotIdGameName", None)
+    snap_empty = parse_all_game_data(raw_empty_active, TriggerConfig())
+    assert snap_empty.active_champion == "Unknown"
+
+
+def test_trigger_objective_warning_not_swallowed_during_cooldown() -> None:
+    cfg = TriggerConfig(min_cooldown_sec=25.0, periodic_fallback_sec=60.0, objective_lead_sec=55, first_dragon_sec=300)
+    trigger = EventTrigger(cfg)
+
+    raw = _sample_mock_raw_game_data()
+    raw["events"]["Events"] = []
+
+    # Opening trigger at 0:20
+    raw["gameData"]["gameTime"] = 20.0
+    assert trigger.evaluate(parse_all_game_data(raw, cfg)).is_opening is True
+
+    # Manual trigger at 235s puts trigger into 25s cooldown until 260s
+    raw["gameData"]["gameTime"] = 235.0
+    assert trigger.evaluate(parse_all_game_data(raw, cfg), manual_requested=True).is_manual is True
+
+    # At 250s (next_dragon_in=50s <= 55s), still in cooldown: must NOT swallow warning
+    raw["gameData"]["gameTime"] = 250.0
+    assert trigger.evaluate(parse_all_game_data(raw, cfg)).should_analyze is False
+
+    # At 265s (next_dragon_in=35s, cooldown expired): dragon warning must fire
+    raw["gameData"]["gameTime"] = 265.0
+    dec = trigger.evaluate(parse_all_game_data(raw, cfg))
+    assert dec.should_analyze is True
+    assert "小龙" in dec.reason
+
 
 
 

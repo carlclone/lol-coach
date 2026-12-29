@@ -97,8 +97,8 @@ hotkey = "f8"
 plan_hotkey = "f7"
 # Initial objective spawn times in seconds (adjust if Riot season timers change)
 first_dragon_sec = 300
-first_grubs_sec = 360
-first_herald_sec = 840
+first_grubs_sec = 480
+first_herald_sec = 900
 first_baron_sec = 1200
 dragon_respawn_sec = 300
 elder_respawn_sec = 360

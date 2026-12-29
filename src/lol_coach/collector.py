@@ -186,6 +186,17 @@ class GameSnapshot:
             items = ",".join(p.major_items[:3]) if p.major_items else "散件"
             return f"{pos}:{p.champion} Lv{p.level} {p.kills}/{p.deaths}/{p.assists} CS{p.cs} [{status}] 装:{items}"
 
+        actor_map: dict[str, str] = {}
+        for side_prefix, group in (("己方", self.allies), ("敌方", self.enemies)):
+            for p in group:
+                label = f"{side_prefix}{p.champion}"
+                if p.name:
+                    actor_map[p.name] = label
+                    if "#" in p.name:
+                        actor_map[p.name.split("#", 1)[0]] = label
+                if p.champion and p.champion not in actor_map:
+                    actor_map[p.champion] = label
+
         recent_events: list[str] = []
         cutoff = self.game_time - recent_window_sec
         for ev in self.events:
@@ -203,7 +214,9 @@ class GameSnapshot:
                 "BaronKill",
                 "AtakhanKill",
             }:
-                recent_events.append(_format_event(ev))
+                recent_events.append(
+                    _format_event(ev, actor_map=actor_map, active_team=self.active_team)
+                )
 
         obj = self.objectives
         timers: dict[str, str] = {}
@@ -262,25 +275,87 @@ def _player_identifier(raw_player: dict[str, Any]) -> str:
     )
 
 
-def _format_event(ev: dict[str, Any]) -> str:
+def _resolve_actor(raw_name: Any, actor_map: dict[str, str] | None) -> str:
+    name = str(raw_name or "?").strip() or "?"
+    if not actor_map:
+        return name
+    if name in actor_map:
+        return actor_map[name]
+    if "#" in name:
+        base = name.split("#", 1)[0]
+        if base in actor_map:
+            return actor_map[base]
+    return name
+
+
+def _format_structure(raw_id: Any, active_team: str, *, is_inhib: bool = False) -> str:
+    text = str(raw_id or "?").strip()
+    if not text:
+        return "?"
+    upper = text.upper()
+
+    side_team = ""
+    if re.search(r"(?:^|_)T1(?:00)?(?:_|$)|ORDER", upper):
+        side_team = "ORDER"
+    elif re.search(r"(?:^|_)T2(?:00)?(?:_|$)|CHAOS", upper):
+        side_team = "CHAOS"
+    if not side_team:
+        return text
+
+    side_label = "己方" if side_team == active_team else "敌方"
+
+    lane_label = ""
+    if re.search(r"(?:^|_)L0(?:_|$)|(?:^|_)R(?:_|$)", upper):
+        lane_label = "下路"
+    elif re.search(r"(?:^|_)L1(?:_|$)|(?:^|_)C(?:_|$)", upper):
+        lane_label = "中路"
+    elif re.search(r"(?:^|_)L2(?:_|$)|(?:^|_)L(?:_|$)", upper):
+        lane_label = "上路"
+
+    if is_inhib:
+        return f"{side_label}{lane_label}水晶"
+
+    if re.search(r"(?:^|_)P[45](?:_|$)", upper):
+        return f"{side_label}门牙塔"
+    if re.search(r"(?:^|_)P1(?:_|$)|(?:^|_)01(?:_|$)", upper):
+        tier_label = "高地塔"
+    elif re.search(r"(?:^|_)P2(?:_|$)|(?:^|_)02(?:_|$)", upper):
+        tier_label = "二塔"
+    elif re.search(r"(?:^|_)P3(?:_|$)|(?:^|_)03(?:_|$)", upper):
+        tier_label = "一塔"
+    else:
+        tier_label = "防御塔"
+    return f"{side_label}{lane_label}{tier_label}"
+
+
+def _format_event(
+    ev: dict[str, Any],
+    *,
+    actor_map: dict[str, str] | None = None,
+    active_team: str = "ORDER",
+) -> str:
     t = format_game_time(float(ev.get("EventTime", 0.0)))
     name = ev.get("EventName", "")
+    killer = _resolve_actor(ev.get("KillerName", "?"), actor_map)
     if name == "ChampionKill":
-        return f"{t} 击杀: {ev.get('KillerName', '?')} 击杀 {ev.get('VictimName', '?')}"
+        victim = _resolve_actor(ev.get("VictimName", "?"), actor_map)
+        return f"{t} 击杀: {killer} 击杀 {victim}"
     if name == "TurretKilled":
-        return f"{t} 推塔: {ev.get('TurretKilled', '?')} (by {ev.get('KillerName', '?')})"
+        turret = _format_structure(ev.get("TurretKilled", "?"), active_team, is_inhib=False)
+        return f"{t} 推塔: {turret} (by {killer})"
     if name == "InhibKilled":
-        return f"{t} 破水晶: {ev.get('InhibKilled', '?')}"
+        inhib = _format_structure(ev.get("InhibKilled", "?"), active_team, is_inhib=True)
+        return f"{t} 破水晶: {inhib}"
     if name == "DragonKill":
-        return f"{t} 小龙({ev.get('DragonType', '')}): {ev.get('KillerName', '?')} 击杀"
+        return f"{t} 小龙({ev.get('DragonType', '')}): {killer} 击杀"
     if name == "BaronKill":
-        return f"{t} 大龙: {ev.get('KillerName', '?')} 击杀"
+        return f"{t} 大龙: {killer} 击杀"
     if name == "HeraldKill":
-        return f"{t} 先锋: {ev.get('KillerName', '?')} 击杀"
+        return f"{t} 先锋: {killer} 击杀"
     if name == "HordeKill":
-        return f"{t} 巢虫: {ev.get('KillerName', '?')} 击杀"
+        return f"{t} 巢虫: {killer} 击杀"
     if name == "AtakhanKill":
-        return f"{t} 厄塔汗: {ev.get('KillerName', '?')} 击杀"
+        return f"{t} 厄塔汗: {killer} 击杀"
     return f"{t} {name}"
 
 
@@ -372,12 +447,11 @@ def parse_all_game_data(
             name_to_team[pid] = summary.team
             if "#" in pid:
                 name_to_team[pid.split("#", 1)[0]] = summary.team
+        if summary.champion and summary.champion not in name_to_team:
+            name_to_team[summary.champion] = summary.team
 
         if active_player_summary is None and (active_ids & p_ids):
             active_player_summary = summary
-
-    if active_player_summary is None and parsed_players:
-        active_player_summary = parsed_players[0]
 
     active_team = active_player_summary.team if active_player_summary else "ORDER"
     allies = [p for p in parsed_players if p.team == active_team]
