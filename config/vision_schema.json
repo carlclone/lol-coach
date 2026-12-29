@@ -1,0 +1,38 @@
+{
+  "type": "object",
+  "properties": {
+    "should_notify": {
+      "type": "boolean",
+      "description": "True when the screenshot reveals actionable 1-minute-ahead guidance or important missing enemy jungler/mid positioning."
+    },
+    "urgency": {
+      "type": "string",
+      "enum": ["low", "medium", "high"],
+      "description": "Urgency level. Use high if missing enemy jungler/mid poses an imminent gank/dive/trap threat or critical objective setup."
+    },
+    "next_minute_action": {
+      "type": "string",
+      "description": "Concise actionable macro plan for ~1 minute from now (45-90s ahead) in Simplified Chinese, max 34 characters."
+    },
+    "missing_prediction": {
+      "type": "string",
+      "description": "Concise Simplified Chinese prediction of missing enemy positions focusing on enemy Jungler and Mid (or state where they are visible/dead), max 46 characters."
+    },
+    "reason": {
+      "type": "string",
+      "description": "Concise Chinese evidence grounded in the minimap, lane wave, HP/wards, and live timers, max 36 characters."
+    },
+    "next_objective": {
+      "type": "string",
+      "description": "Short tag for the focus/objective, e.g. 小龙 1:05, 防打野抓中, or 控河道视野."
+    }
+  },
+  "required": [
+    "should_notify",
+    "urgency",
+    "next_minute_action",
+    "missing_prediction",
+    "reason",
+    "next_objective"
+  ]
+}

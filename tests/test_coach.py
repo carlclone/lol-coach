@@ -9,10 +9,12 @@ from PIL import Image
 from lol_coach.agy_bridge import (
     AgyCoachSession,
     AgyPreGameAdvisor,
+    AgyVisionSession,
     ChampPickAdvice,
     ChampRecommendation,
     CoachDecision,
     PreGamePlan,
+    VisionAnalysis,
     _parse_json_fallback,
     build_agy_env,
 )
@@ -44,7 +46,9 @@ from lol_coach.lcu_client import (
     parse_gameflow_lineup,
 )
 from lol_coach.main import (
+    LiveCoachRunner,
     _check_decision_staleness,
+    _check_vision_staleness,
     _sample_mock_champ_select,
     _sample_mock_raw_game_data,
 )
@@ -69,11 +73,16 @@ def test_load_default_config_for_1680x1050_and_proxy() -> None:
     assert cfg.trigger.first_grubs_sec == 480
     assert cfg.trigger.first_herald_sec == 900
     assert cfg.agy.model == "gemini-4-hydrogen-low"
+    assert cfg.agy.vision_enabled is True
+    assert cfg.agy.vision_timeout_sec == 35.0
+    assert cfg.agy.vision_max_stale_sec == 45.0
+    assert cfg.agy.vision_max_turns_per_session == 6
     assert cfg.agy.timeout_sec == 25.0
     assert cfg.agy.max_turns_per_session == 8
     assert cfg.agy.http_proxy == "http://127.0.0.1:7890"
     assert cfg.agy.https_proxy == "http://127.0.0.1:7890"
     assert cfg.agy.schema_path.exists()
+    assert cfg.agy.vision_schema_path.exists()
     assert cfg.agy.champ_pick_schema_path.exists()
     assert cfg.agy.pregame_plan_schema_path.exists()
     assert cfg.pregame.analyze_teammates is True
@@ -1942,6 +1951,168 @@ def test_screen_capturer_handles_capture_error_gracefully(tmp_path: Path) -> Non
     )
     with patch.object(capturer, "_capture_fullscreen", side_effect=RuntimeError("GDI grab failed")):
         assert capturer.capture_for_analysis(120.0, force=True) is None
+
+
+def test_vision_session_prompt_and_structured_output(tmp_path: Path) -> None:
+    vision_schema = tmp_path / "vision_schema.json"
+    vision_schema.write_text(json.dumps({"type": "object"}), encoding="utf-8")
+    screen_file = generate_mock_screen(tmp_path / "frames" / "screen_t0740.jpg")
+
+    cfg = AgyConfig(
+        model="gemini-4-hydrogen-low",
+        vision_enabled=True,
+        frames_dir=tmp_path / "frames",
+        vision_schema_path=vision_schema,
+    )
+    vs = AgyVisionSession(cfg, cwd=tmp_path)
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+
+    fake_result = {
+        "status": "SUCCESS",
+        "structured_output": {
+            "should_notify": True,
+            "urgency": "high",
+            "next_minute_action": "推完下波中线立刻回城补真眼，提前占小龙河道",
+            "missing_prediction": "打野李青消失，大概率刷完上半区转中/河道；中单发条可能回城补装",
+            "reason": "小地图红方打野中路未露头，小龙40秒后刷新",
+            "next_objective": "小龙 0:40",
+        },
+    }
+    with (
+        patch.object(vs._proc, "start") as m_start,
+        patch.object(vs._proc, "is_alive", return_value=False),
+        patch.object(vs._proc, "send_turn", return_value=fake_result) as m_send,
+    ):
+        res = vs.analyze(snap, "小龙刷新预警", screen_file, is_manual=False)
+
+    assert m_start.call_count == 1
+    sent_prompt = m_send.call_args.args[0]
+    assert "read_file" in sent_prompt
+    assert str(screen_file.resolve()) in sent_prompt
+    assert "一分钟后" in sent_prompt
+    assert "敌方打野=" in sent_prompt
+    assert "敌方中路=" in sent_prompt
+    assert res.should_notify is True
+    assert res.urgency == "high"
+    assert "小龙河道" in res.next_minute_action
+    assert "李青" in res.missing_prediction
+    assert res.next_objective == "小龙 0:40"
+
+
+def test_vision_staleness_overlay_and_archive_integration(tmp_path: Path) -> None:
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+    slow_vision = VisionAnalysis(
+        should_notify=True,
+        urgency="medium",
+        next_minute_action="下波线推进后先控上半区河道视野",
+        missing_prediction="打野李青消失，大概率在下半区刷野；中单发条在线",
+        reason="小地图未见敌方打野",
+        next_objective="视野预判",
+        duration_sec=50.0,
+    )
+    assert "耗时过长" in _check_vision_staleness(snap, slow_vision, is_manual=False, max_stale_sec=45.0)
+    assert _check_vision_staleness(snap, slow_vision, is_manual=True, max_stale_sec=45.0) == ""
+
+    raw_ended = _sample_mock_raw_game_data()
+    raw_ended["events"]["Events"].append({"EventID": 99, "EventName": "GameEnd", "EventTime": 800.0, "Result": "Win"})
+    snap_ended = parse_all_game_data(raw_ended, TriggerConfig())
+    assert _check_vision_staleness(snap_ended, slow_vision, is_manual=True, max_stale_sec=45.0) == "对局已结束"
+
+    # Overlay records vision entry with kind="vision" & missing_prediction
+    ov = ClickThroughOverlay(OverlayConfig(history_max_items=4), plan_hotkey="f7")
+    ov._record_vision(slow_vision, "12:20")
+    assert len(ov._decision_history) == 1
+    assert ov._decision_history[0].kind == "vision"
+    assert "李青" in ov._decision_history[0].missing_prediction
+
+    # Archive records vision analysis and reuses the same frame file without duplicating
+    archive_cfg = ArchiveConfig(enabled=True, matches_dir=tmp_path / "matches", archive_frames=True)
+    agy_cfg = AgyConfig(model="gemini-4-hydrogen-low", frames_dir=tmp_path / "frames")
+    mgr = MatchArchiveManager(archive_cfg, agy_cfg)
+    mgr.start_live_match(snap)
+
+    shot = generate_mock_screen(tmp_path / "frames" / "screen_t0740_12345.jpg")
+    mgr.record_analysis(
+        snap,
+        trigger_reason="定时巡检",
+        decision=CoachDecision(True, "medium", "推中线回城", "经济够大件", "回城", duration_sec=2.1),
+        screen_path=shot,
+    )
+    match_dir = mgr.record_vision_analysis(
+        snap,
+        trigger_reason="定时巡检",
+        vision=slow_vision,
+        screen_path=shot,
+    )
+    assert match_dir is not None
+    frames_in_archive = list((match_dir / "frames").glob("*.jpg"))
+    assert len(frames_in_archive) == 1  # Reused frame without duplicating
+
+    detail = load_archived_match(tmp_path / "matches", match_dir.name)
+    assert detail is not None
+    assert len(detail["analyses"]) == 2
+    assert detail["analyses"][1]["kind"] == "vision"
+    assert detail["analyses"][1]["decision"]["missing_prediction"] == slow_vision.missing_prediction
+    assert "视野预判" in detail["report_md"]
+    assert "1分钟后行动" in detail["report_md"]
+    assert "敌方消失预测（打野/中路）" in detail["report_md"]
+
+
+def test_runner_async_vision_coalesces_latest_frame_and_cancels_on_reset(tmp_path: Path) -> None:
+    import threading
+
+    cfg = load_config()
+    cfg.archive.enabled = False
+    cfg.agy.vision_enabled = True
+    ov = ClickThroughOverlay(cfg.overlay, plan_hotkey="f7")
+    runner = LiveCoachRunner(cfg, ov)
+    runner._in_game = True
+
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+    f1 = generate_mock_screen(tmp_path / "screen_1.jpg")
+    f2 = generate_mock_screen(tmp_path / "screen_2.jpg")
+    f3 = generate_mock_screen(tmp_path / "screen_3.jpg")
+
+    started = threading.Event()
+    release = threading.Event()
+    analyzed_files: list[str] = []
+
+    def fake_analyze(snapshot, trigger_reason, screen_path, *, is_manual=False):
+        analyzed_files.append(screen_path.name)
+        if screen_path.name == "screen_1.jpg":
+            started.set()
+            release.wait(timeout=3.0)
+        return VisionAnalysis(
+            should_notify=True,
+            urgency="medium",
+            next_minute_action="推线控视野",
+            missing_prediction="打野李青大概率在上半区",
+            reason="小地图视野",
+            next_objective="视野预判",
+            duration_sec=1.5,
+        )
+
+    with (
+        patch.object(runner._vision_session, "analyze", side_effect=fake_analyze),
+        patch.object(runner._collector, "fetch", return_value=snap),
+        patch.object(runner._overlay, "show_vision_analysis") as m_show,
+    ):
+        runner._dispatch_vision_analysis(snapshot=snap, trigger_reason="t1", screen_path=f1, is_manual=False)
+        assert started.wait(timeout=2.0)
+        # While f1 is in flight, dispatch f2 then f3 -> f2 should be coalesced away, only f3 runs next
+        runner._dispatch_vision_analysis(snapshot=snap, trigger_reason="t2", screen_path=f2, is_manual=False)
+        runner._dispatch_vision_analysis(snapshot=snap, trigger_reason="t3", screen_path=f3, is_manual=False)
+        release.set()
+
+        # Wait for worker to finish
+        deadline = 0
+        while runner._vision_in_flight and deadline < 100:
+            threading.Event().wait(0.02)
+            deadline += 1
+
+    assert analyzed_files == ["screen_1.jpg", "screen_3.jpg"]
+    assert m_show.call_count == 2
+
 
 
 

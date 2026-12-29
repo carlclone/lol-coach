@@ -49,11 +49,17 @@ class AgyConfig:
     https_proxy: str = "http://127.0.0.1:7890"
     model: str = "gemini-4-hydrogen-low"
     opening_model: str = ""
+    vision_enabled: bool = True
+    vision_model: str = ""
     timeout_sec: float = 25.0
     pregame_timeout_sec: float = 45.0
+    vision_timeout_sec: float = 35.0
+    vision_max_stale_sec: float = 45.0
     max_turns_per_session: int = 8
+    vision_max_turns_per_session: int = 6
     frames_dir: Path = Path("runtime/frames")
     schema_path: Path = Path("config/decision_schema.json")
+    vision_schema_path: Path = Path("config/vision_schema.json")
     champ_pick_schema_path: Path = Path("config/champ_pick_schema.json")
     pregame_plan_schema_path: Path = Path("config/pregame_plan_schema.json")
     dangerously_skip_permissions: bool = False
@@ -170,6 +176,9 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     agy_raw = dict(raw.get("agy", {}))
     frames_dir = _resolve_path(root_dir, agy_raw.pop("frames_dir", "runtime/frames"))
     schema_path = _resolve_path(root_dir, agy_raw.pop("schema_path", "config/decision_schema.json"))
+    vision_schema_path = _resolve_path(
+        root_dir, agy_raw.pop("vision_schema_path", "config/vision_schema.json")
+    )
     champ_pick_schema_path = _resolve_path(
         root_dir, agy_raw.pop("champ_pick_schema_path", "config/champ_pick_schema.json")
     )
@@ -179,6 +188,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     agy = AgyConfig(
         frames_dir=frames_dir,
         schema_path=schema_path,
+        vision_schema_path=vision_schema_path,
         champ_pick_schema_path=champ_pick_schema_path,
         pregame_plan_schema_path=pregame_plan_schema_path,
         **agy_raw,
@@ -354,6 +364,12 @@ def save_config_updates(cfg: AppConfig, updates: dict[str, Any]) -> AppConfig:
 
     if "opening_model" in updates:
         agy_updates["opening_model"] = str(updates["opening_model"]).strip()
+
+    if "vision_enabled" in updates:
+        agy_updates["vision_enabled"] = bool(updates["vision_enabled"])
+
+    if "vision_model" in updates:
+        agy_updates["vision_model"] = str(updates["vision_model"]).strip()
 
     if "http_proxy" in updates:
         agy_updates["http_proxy"] = str(updates["http_proxy"]).strip()

@@ -8,7 +8,7 @@ import sys
 import tkinter as tk
 from typing import Any, Literal
 
-from lol_coach.agy_bridge import ChampPickAdvice, CoachDecision, PreGamePlan
+from lol_coach.agy_bridge import ChampPickAdvice, CoachDecision, PreGamePlan, VisionAnalysis
 from lol_coach.config import OverlayConfig
 
 logger = logging.getLogger(__name__)
@@ -31,6 +31,12 @@ URGENCY_COLORS = {
     "low": ("#64748B", "#1E293B", "#CBD5E1"),
 }
 
+VISION_URGENCY_COLORS = {
+    "high": ("#FF5A36", "#3B1510", "#FFD4C9"),
+    "medium": ("#A855F7", "#2E1065", "#E9D5FF"),
+    "low": ("#64748B", "#1E293B", "#CBD5E1"),
+}
+
 
 @dataclass(slots=True)
 class _HistoryEntry:
@@ -39,12 +45,15 @@ class _HistoryEntry:
     next_objective: str
     direction: str
     reason: str
+    kind: str = "macro"  # "macro" | "vision"
+    missing_prediction: str = ""
 
 
 @dataclass(slots=True)
 class _OverlayCommand:
     kind: Literal[
         "decision",
+        "vision",
         "status",
         "champ_picks",
         "pregame_plan",
@@ -54,6 +63,7 @@ class _OverlayCommand:
         "stop",
     ]
     decision: CoachDecision | None = None
+    vision: VisionAnalysis | None = None
     champ_picks: ChampPickAdvice | None = None
     pregame_plan: PreGamePlan | None = None
     champion: str = ""
@@ -112,7 +122,7 @@ class ClickThroughOverlay:
         self._saved_plan_champion: str = ""
         self._decision_history: list[_HistoryEntry] = []
         self._current_view: Literal[
-            "none", "decision", "status", "champ_picks", "pregame_plan", "history_panel"
+            "none", "decision", "vision", "status", "champ_picks", "pregame_plan", "history_panel"
         ] = "none"
         self._is_visible: bool = False
 
@@ -121,6 +131,16 @@ class ClickThroughOverlay:
             _OverlayCommand(
                 kind="decision",
                 decision=decision,
+                game_time=game_time,
+                duration_sec=self._cfg.display_seconds,
+            )
+        )
+
+    def show_vision_analysis(self, vision: VisionAnalysis, game_time: str) -> None:
+        self._cmd_q.put(
+            _OverlayCommand(
+                kind="vision",
+                vision=vision,
                 game_time=game_time,
                 duration_sec=self._cfg.display_seconds,
             )
@@ -446,6 +466,24 @@ class ClickThroughOverlay:
             next_objective=decision.next_objective,
             direction=decision.direction,
             reason=decision.reason,
+            kind="macro",
+        )
+        self._decision_history.insert(0, entry)
+        max_items = max(1, int(self._cfg.history_max_items))
+        if len(self._decision_history) > max_items:
+            del self._decision_history[max_items:]
+
+    def _record_vision(self, vision: VisionAnalysis, game_time: str) -> None:
+        if not vision.next_minute_action and not vision.missing_prediction:
+            return
+        entry = _HistoryEntry(
+            game_time=game_time or "--:--",
+            urgency=vision.urgency,
+            next_objective=vision.next_objective or "视野预判",
+            direction=vision.next_minute_action or vision.missing_prediction,
+            reason=vision.reason,
+            kind="vision",
+            missing_prediction=vision.missing_prediction,
         )
         self._decision_history.insert(0, entry)
         max_items = max(1, int(self._cfg.history_max_items))
@@ -491,6 +529,9 @@ class ClickThroughOverlay:
                 elif cmd.kind == "decision" and cmd.decision is not None:
                     self._record_decision(cmd.decision, cmd.game_time)
                     self._render_decision(cmd.decision, cmd.game_time, cmd.duration_sec)
+                elif cmd.kind == "vision" and cmd.vision is not None:
+                    self._record_vision(cmd.vision, cmd.game_time)
+                    self._render_vision(cmd.vision, cmd.game_time, cmd.duration_sec)
                 elif cmd.kind == "champ_picks" and cmd.champ_picks is not None:
                     self._render_champ_picks(cmd.champ_picks, cmd.duration_sec)
                 elif cmd.kind == "pregame_plan" and cmd.pregame_plan is not None:
@@ -566,6 +607,45 @@ class ClickThroughOverlay:
             self._meta_lbl.configure(text=" · ".join(meta_parts))
 
         self._current_view = "decision"
+        self._show_and_schedule_hide(duration_sec)
+
+    def _render_vision(self, vision: VisionAnalysis, game_time: str, duration_sec: float) -> None:
+        accent_hex, badge_bg, badge_fg = VISION_URGENCY_COLORS.get(
+            vision.urgency, VISION_URGENCY_COLORS["medium"]
+        )
+        if self._accent_bar:
+            self._accent_bar.configure(bg=accent_hex)
+        if self._badge_lbl:
+            obj = vision.next_objective.strip()
+            if obj and obj != "视野预判":
+                tag = f"视野预判 · {obj}"
+            else:
+                tag = "视野预判"
+            self._badge_lbl.configure(text=tag, bg=badge_bg, fg=badge_fg)
+        if self._direction_lbl:
+            headline = (
+                f"1分钟后：{vision.next_minute_action}"
+                if vision.next_minute_action
+                else vision.missing_prediction
+            )
+            self._direction_lbl.configure(text=headline, fg="#F8FAFC")
+        if self._reason_lbl:
+            self._reason_lbl.configure(text=vision.reason or "异步画面与小地图推演")
+        if self._meta_lbl:
+            meta_parts = [
+                p
+                for p in [game_time, f"{vision.duration_sec:.1f}s" if vision.duration_sec > 0 else ""]
+                if p
+            ]
+            self._meta_lbl.configure(text=" · ".join(meta_parts))
+
+        if vision.missing_prediction and vision.next_minute_action:
+            pred_color = "#FB7185" if vision.urgency == "high" else "#FBBF24"
+            self._set_detail_rows([("敌方去向", pred_color, vision.missing_prediction)])
+        else:
+            self._clear_details()
+
+        self._current_view = "vision"
         self._show_and_schedule_hide(duration_sec)
 
     def _render_champ_picks(self, advice: ChampPickAdvice, duration_sec: float) -> None:
@@ -757,8 +837,9 @@ class ClickThroughOverlay:
             else:
                 hist_wrap = max(260, self._cfg.width - 145)
                 for idx, item in enumerate(history):
-                    accent_hex, badge_bg, badge_fg = URGENCY_COLORS.get(
-                        item.urgency, URGENCY_COLORS["medium"]
+                    palette = VISION_URGENCY_COLORS if item.kind == "vision" else URGENCY_COLORS
+                    accent_hex, badge_bg, badge_fg = palette.get(
+                        item.urgency, palette["medium"]
                     )
                     item_bg = "#101B2E" if idx == 0 else "#0D1626"
                     card = tk.Frame(self._detail_frame, bg=item_bg, padx=6, pady=4)
@@ -768,15 +849,16 @@ class ClickThroughOverlay:
 
                     left_col = tk.Frame(card, bg=item_bg)
                     left_col.pack(side="left", anchor="n", padx=(0, 8))
+                    time_badge = f"视野 {item.game_time}" if item.kind == "vision" else item.game_time
                     tk.Label(
                         left_col,
-                        text=item.game_time,
+                        text=time_badge,
                         bg=badge_bg,
                         fg=badge_fg,
                         font=(self._cfg.font_family, 8, "bold"),
                         padx=5,
                         pady=1,
-                        width=6,
+                        width=8 if item.kind == "vision" else 6,
                         anchor="center",
                     ).pack(anchor="w")
                     if item.next_objective:
@@ -791,9 +873,12 @@ class ClickThroughOverlay:
 
                     body_col = tk.Frame(card, bg=item_bg)
                     body_col.pack(side="left", fill="x", expand=True)
+                    dir_text = (
+                        f"1分钟后：{item.direction}" if item.kind == "vision" else item.direction
+                    )
                     tk.Label(
                         body_col,
-                        text=item.direction,
+                        text=dir_text,
                         bg=item_bg,
                         fg="#F8FAFC" if idx == 0 else "#E2E8F0",
                         font=(self._cfg.font_family, 9, "bold"),
@@ -801,6 +886,17 @@ class ClickThroughOverlay:
                         justify="left",
                         wraplength=hist_wrap,
                     ).pack(fill="x", anchor="w")
+                    if item.missing_prediction:
+                        tk.Label(
+                            body_col,
+                            text=f"敌方去向：{item.missing_prediction}",
+                            bg=item_bg,
+                            fg="#FBBF24" if item.urgency != "high" else "#FB7185",
+                            font=(self._cfg.font_family, 8, "bold"),
+                            anchor="w",
+                            justify="left",
+                            wraplength=hist_wrap,
+                        ).pack(fill="x", anchor="w", pady=(1, 0))
                     if item.reason:
                         tk.Label(
                             body_col,

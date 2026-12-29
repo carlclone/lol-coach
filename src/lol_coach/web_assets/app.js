@@ -645,6 +645,7 @@
       const dec = item.decision || {};
       const hasErr = Boolean(dec.raw_error);
       if (state.timelineFilter === "notified" && (hasErr || !dec.should_notify)) return false;
+      if (state.timelineFilter === "vision" && item.kind !== "vision") return false;
       if (state.timelineFilter === "manual" && !item.is_manual) return false;
       if (state.timelineFilter === "frames" && !item.screenshot_exists) return false;
       if (state.timelineFilter === "silent" && (hasErr || dec.should_notify)) return false;
@@ -654,6 +655,7 @@
         item.game_time,
         item.trigger_reason,
         dec.direction,
+        dec.missing_prediction,
         dec.reason,
         dec.next_objective,
         dec.raw_error,
@@ -676,6 +678,7 @@
           <div class="filter-pills" id="tl-filters">
             ${[
               ["all", "全部"],
+              ["vision", "视野预判"],
               ["notified", "已弹窗"],
               ["manual", "手动 F8"],
               ["frames", "含截图"],
@@ -711,11 +714,13 @@
         const dec = item.decision || {};
         const snap = item.snapshot || {};
         const urg = urgencyInfo(dec);
+        const isVision = item.kind === "vision";
         const hasErr = Boolean(dec.raw_error);
         const hasShot = Boolean(item.screenshot_exists && item.screenshot_url);
 
         const badges = [
           `<span class="time-pill">#${item.index} · ${esc(item.game_time || "--:--")}</span>`,
+          isVision ? `<span class="tag tag-draft">视野预判</span>` : "",
           `<span class="tag ${urg.badgeCls}">${urg.label}</span>`,
           !hasErr
             ? dec.should_notify
@@ -729,14 +734,22 @@
           dec.next_objective ? `<span class="tag tag-medium">目标: ${esc(dec.next_objective)}</span>` : "",
         ].join("");
 
+        const directionText = isVision && dec.direction ? `1分钟后：${dec.direction}` : dec.direction;
         const directionHtml = hasErr
           ? `<div class="analysis-direction" style="color:#fda4af">${esc(dec.raw_error)}</div>`
-          : dec.direction
-          ? `<div class="analysis-direction">${esc(dec.direction)}</div>`
+          : directionText
+          ? `<div class="analysis-direction">${esc(directionText)}</div>`
           : `<div class="analysis-direction silent">本轮局势平稳，未推送新方向</div>`;
 
+        const missingHtml =
+          !hasErr && dec.missing_prediction
+            ? `<div class="analysis-reason" style="color:#fbbf24;font-weight:600">敌方去向（打野/中路）：${esc(
+                dec.missing_prediction
+              )}</div>`
+            : "";
+
         const reasonHtml = !hasErr && dec.reason
-          ? `<div class="analysis-reason">依据：${esc(dec.reason)}</div>`
+          ? `<div class="analysis-reason">${isVision ? "画面依据" : "依据"}：${esc(dec.reason)}</div>`
           : "";
 
         const metaParts = [
@@ -766,6 +779,7 @@
             <div>
               <div class="analysis-head">${badges}</div>
               ${directionHtml}
+              ${missingHtml}
               ${reasonHtml}
               <div class="analysis-meta">
                 ${metaParts.map((p) => `<span>${esc(p)}</span>`).join("")}

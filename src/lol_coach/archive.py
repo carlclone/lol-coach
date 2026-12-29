@@ -11,7 +11,7 @@ import threading
 from typing import Any
 from urllib.parse import quote
 
-from lol_coach.agy_bridge import ChampPickAdvice, CoachDecision, PreGamePlan
+from lol_coach.agy_bridge import ChampPickAdvice, CoachDecision, PreGamePlan, VisionAnalysis
 from lol_coach.collector import GameSnapshot, PlayerSummary, format_game_time
 from lol_coach.config import AgyConfig, ArchiveConfig
 from lol_coach.lcu_client import ChampSelectSnapshot, _normalize_pos
@@ -331,12 +331,14 @@ def render_match_markdown(record: dict[str, Any]) -> str:
         for item in analyses:
             idx = item.get("index", 0)
             g_time = item.get("game_time", "--:--")
+            kind = str(item.get("kind", "macro"))
+            is_vision = kind == "vision"
             dec = item.get("decision", {})
             snap = item.get("snapshot", {})
             err = str(dec.get("raw_error", "")).strip()
 
             if err:
-                badge = "分析失败"
+                badge = "视野预判 · 分析失败" if is_vision else "分析失败"
                 title = err[:60]
             else:
                 urg = _URGENCY_LABELS.get(str(dec.get("urgency", "medium")), "常规")
@@ -345,8 +347,9 @@ def render_match_markdown(record: dict[str, Any]) -> str:
                     notify_tag = f"已拦截({stale_reason})"
                 else:
                     notify_tag = "已提示" if dec.get("should_notify") else "静默未弹窗"
-                badge = f"{urg} · {notify_tag}"
-                title = dec.get("direction") or "无新方向提示"
+                prefix = "视野预判 · " if is_vision else ""
+                badge = f"{prefix}{urg} · {notify_tag}"
+                title = dec.get("direction") or dec.get("missing_prediction") or "无新方向提示"
 
             lines.append(f"### #{idx} [{g_time}] [{badge}] {title}")
             lines.append("")
@@ -370,10 +373,18 @@ def render_match_markdown(record: dict[str, Any]) -> str:
             else:
                 if item.get("stale_reason"):
                     lines.append(f"- **拦截原因**：{item['stale_reason']}")
-                if dec.get("direction"):
-                    lines.append(f"- **建议方向**：{dec['direction']}")
-                if dec.get("reason"):
-                    lines.append(f"- **判断依据**：{dec['reason']}")
+                if is_vision:
+                    if dec.get("direction"):
+                        lines.append(f"- **1分钟后行动**：{dec['direction']}")
+                    if dec.get("missing_prediction"):
+                        lines.append(f"- **敌方消失预测（打野/中路）**：{dec['missing_prediction']}")
+                    if dec.get("reason"):
+                        lines.append(f"- **画面依据**：{dec['reason']}")
+                else:
+                    if dec.get("direction"):
+                        lines.append(f"- **建议方向**：{dec['direction']}")
+                    if dec.get("reason"):
+                        lines.append(f"- **判断依据**：{dec['reason']}")
 
             shot_rel = item.get("screenshot")
             if shot_rel:
@@ -518,7 +529,8 @@ class MatchArchiveManager:
         )
         manual = sum(1 for a in analyses if a.get("is_manual"))
         errors = sum(1 for a in analyses if a.get("decision", {}).get("raw_error"))
-        frames_count = sum(1 for a in analyses if a.get("screenshot"))
+        frames_count = len({str(a.get("screenshot")) for a in analyses if a.get("screenshot")})
+        vision_count = sum(1 for a in analyses if a.get("kind") == "vision")
         latencies = [
             float(a.get("decision", {}).get("duration_sec", 0.0))
             for a in analyses
@@ -530,6 +542,7 @@ class MatchArchiveManager:
             "notified_count": notified,
             "manual_count": manual,
             "error_count": errors,
+            "vision_count": vision_count,
             "archived_frames_count": frames_count,
             "avg_latency_sec": avg_latency,
         }
@@ -550,14 +563,18 @@ class MatchArchiveManager:
             logger.warning("Failed to flush match archive to %s: %s", self._match_dir, exc)
         return self._match_dir
 
-    def _copy_frame_locked(self, screen_path: Path | None, index: int) -> str:
+    def _copy_frame_locked(self, screen_path: Path | None, index: int, *, reuse_existing: bool = False) -> str:
         if not self._cfg.archive_frames or self._match_dir is None:
             return ""
-        if screen_path is None or not screen_path.exists():
+        if screen_path is None:
             return ""
         frames_dir = self._match_dir / "frames"
         frames_dir.mkdir(parents=True, exist_ok=True)
         dest = frames_dir / screen_path.name
+        if reuse_existing and dest.exists():
+            return f"frames/{dest.name}"
+        if not screen_path.exists():
+            return ""
         if dest.exists():
             dest = frames_dir / f"{screen_path.stem}_{index:03d}{screen_path.suffix}"
         try:
@@ -780,6 +797,7 @@ class MatchArchiveManager:
             analyses.append(
                 {
                     "index": idx,
+                    "kind": "macro",
                     "recorded_at": _now_iso(),
                     "game_time_sec": round(snapshot.game_time, 1),
                     "game_time": format_game_time(snapshot.game_time),
@@ -796,6 +814,54 @@ class MatchArchiveManager:
                         "reason": decision.reason,
                         "duration_sec": round(decision.duration_sec, 2),
                         "raw_error": decision.raw_error,
+                    },
+                    "snapshot": snapshot.to_compact_dict(),
+                }
+            )
+            return self._flush_locked()
+
+    def record_vision_analysis(
+        self,
+        snapshot: GameSnapshot,
+        *,
+        trigger_reason: str,
+        vision: VisionAnalysis,
+        screen_path: Path | None,
+        is_manual: bool = False,
+        stale_reason: str = "",
+    ) -> Path | None:
+        if not self._cfg.enabled:
+            return None
+        with self._lock:
+            if self._record is None:
+                return None
+
+            self._maybe_heal_player_locked(snapshot)
+            analyses = self._record["analyses"]
+            idx = len(analyses) + 1
+            archived_frame = self._copy_frame_locked(screen_path, idx, reuse_existing=True)
+
+            analyses.append(
+                {
+                    "index": idx,
+                    "kind": "vision",
+                    "recorded_at": _now_iso(),
+                    "game_time_sec": round(snapshot.game_time, 1),
+                    "game_time": format_game_time(snapshot.game_time),
+                    "trigger_reason": f"异步视野预判 · {trigger_reason}",
+                    "is_opening": False,
+                    "is_manual": is_manual,
+                    "stale_reason": stale_reason,
+                    "screenshot": archived_frame,
+                    "decision": {
+                        "should_notify": vision.should_notify,
+                        "urgency": vision.urgency,
+                        "next_objective": vision.next_objective or "视野预判",
+                        "direction": vision.next_minute_action,
+                        "missing_prediction": vision.missing_prediction,
+                        "reason": vision.reason,
+                        "duration_sec": round(vision.duration_sec, 2),
+                        "raw_error": vision.raw_error,
                     },
                     "snapshot": snapshot.to_compact_dict(),
                 }

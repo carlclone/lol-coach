@@ -33,6 +33,18 @@ class CoachDecision:
 
 
 @dataclass(slots=True)
+class VisionAnalysis:
+    should_notify: bool
+    urgency: str  # "low" | "medium" | "high"
+    next_minute_action: str
+    missing_prediction: str
+    reason: str
+    next_objective: str
+    duration_sec: float = 0.0
+    raw_error: str = ""
+
+
+@dataclass(slots=True)
 class ChampRecommendation:
     champion: str
     reason: str
@@ -953,6 +965,218 @@ class AgyCoachSession:
                 logger.debug("agy stderr: %s", text)
 
 
+class AgyVisionSession:
+    """Async persistent stream-json vision session that inspects screenshots via read_file."""
+
+    def __init__(self, cfg: AgyConfig, cwd: Path) -> None:
+        self._cfg = cfg
+        self._cwd = cwd
+        self._proc = _StreamJsonProcess(cfg, cwd)
+        self._turns_in_session = 0
+        self._pregame_plan: PreGamePlan | None = None
+        self._lineup_profiles: dict[str, list[str]] | None = None
+        self._last_summary = ""
+        self._lock = threading.Lock()
+
+    def set_pregame_plan(self, plan: PreGamePlan) -> None:
+        with self._lock:
+            self._pregame_plan = plan
+
+    def set_lineup_profiles(self, profiles: dict[str, list[str]] | None) -> None:
+        with self._lock:
+            self._lineup_profiles = profiles
+
+    def warm_session(self) -> None:
+        """Pre-start the persistent vision agy session in the background."""
+        if not self._cfg.vision_enabled:
+            return
+        with self._lock:
+            if self._proc.is_alive():
+                return
+            try:
+                self._start_locked()
+            except Exception as exc:
+                logger.debug("Pre-warm vision agy session skipped: %s", exc)
+
+    def _start_locked(self) -> None:
+        if self._proc.is_alive():
+            return
+        model = self._cfg.vision_model.strip() or self._cfg.model
+        self._proc.start(
+            model=model,
+            schema_path=self._cfg.vision_schema_path,
+            add_dir=self._cfg.frames_dir,
+        )
+        self._turns_in_session = 0
+
+    def close(self) -> None:
+        with self._lock:
+            self._turns_in_session = 0
+            self._proc.close()
+
+    def reset_match(self, keep_pregame_plan: bool = False) -> None:
+        with self._lock:
+            if not keep_pregame_plan:
+                self._pregame_plan = None
+                self._lineup_profiles = None
+            self._last_summary = ""
+            if keep_pregame_plan and self._proc.is_alive() and self._turns_in_session == 0:
+                return
+            self._turns_in_session = 0
+            self._proc.close()
+
+    def mark_notified(self, action: str, missing_prediction: str) -> None:
+        parts = [p.strip() for p in (action, missing_prediction) if p and p.strip()]
+        if not parts:
+            return
+        with self._lock:
+            self._last_summary = " | ".join(parts)
+
+    def analyze(
+        self,
+        snapshot: GameSnapshot,
+        trigger_reason: str,
+        screen_path: Path,
+        *,
+        is_manual: bool = False,
+    ) -> VisionAnalysis:
+        with self._lock:
+            if self._turns_in_session >= self._cfg.vision_max_turns_per_session:
+                logger.info(
+                    "Rotating vision agy session after %d turns to keep image context compact.",
+                    self._turns_in_session,
+                )
+                self._proc.close()
+                self._turns_in_session = 0
+
+            self._start_locked()
+            prompt = self._build_prompt(
+                snapshot=snapshot,
+                trigger_reason=trigger_reason,
+                screen_path=screen_path,
+                is_manual=is_manual,
+            )
+
+            t0 = time.monotonic()
+            result_payload = self._proc.send_turn(prompt, timeout=self._cfg.vision_timeout_sec)
+            status = str(result_payload.get("status", "ERROR"))
+            if status != "SUCCESS" and _is_retryable_pipe_error(str(result_payload.get("error", ""))):
+                logger.warning("Vision agy pipe dropped; restarting session and retrying once.")
+                self._proc.close()
+                self._turns_in_session = 0
+                self._start_locked()
+                prompt = self._build_prompt(
+                    snapshot=snapshot,
+                    trigger_reason=trigger_reason,
+                    screen_path=screen_path,
+                    is_manual=is_manual,
+                )
+                result_payload = self._proc.send_turn(prompt, timeout=self._cfg.vision_timeout_sec)
+                status = str(result_payload.get("status", "ERROR"))
+            elapsed = time.monotonic() - t0
+            self._turns_in_session += 1
+
+            if status != "SUCCESS":
+                err = str(result_payload.get("error") or "\n".join(self._proc.stderr_tail[-5:]))
+                if "auth" in err.lower() or "sign in" in err.lower():
+                    raise AgyAuthError("agy CLI 未登录，请先配置代理并在终端运行 `agy` 完成登录。")
+                return VisionAnalysis(
+                    should_notify=False,
+                    urgency="low",
+                    next_minute_action="",
+                    missing_prediction="",
+                    reason="",
+                    next_objective="",
+                    duration_sec=elapsed,
+                    raw_error=err,
+                )
+
+            data = result_payload.get("structured_output")
+            if not isinstance(data, dict):
+                data = _parse_vision_json_fallback(str(result_payload.get("response", "")))
+
+            return VisionAnalysis(
+                should_notify=bool(data.get("should_notify", False)),
+                urgency=_normalize_urgency(str(data.get("urgency", "medium"))),
+                next_minute_action=str(data.get("next_minute_action", "")).strip(),
+                missing_prediction=str(data.get("missing_prediction", "")).strip(),
+                reason=str(data.get("reason", "")).strip(),
+                next_objective=str(data.get("next_objective", "")).strip(),
+                duration_sec=elapsed,
+            )
+
+    @staticmethod
+    def _format_enemy_key_targets(snapshot: GameSnapshot) -> str:
+        """Highlight enemy Jungler and Mid (champion name, level, alive/dead status) for tracking."""
+        jg_parts: list[str] = []
+        mid_parts: list[str] = []
+        other_parts: list[str] = []
+        for p in snapshot.enemies:
+            pos = (p.position or "").upper()
+            status = f"阵亡(复活{int(round(p.respawn_timer))}s)" if p.is_dead else "存活"
+            desc = f"{p.champion}(Lv{p.level},{status})"
+            if pos == "JUNGLE":
+                jg_parts.append(desc)
+            elif pos == "MIDDLE":
+                mid_parts.append(desc)
+            else:
+                other_parts.append(f"{pos or '?'}:{desc}")
+        segs: list[str] = []
+        if jg_parts:
+            segs.append("敌方打野=" + "/".join(jg_parts))
+        if mid_parts:
+            segs.append("敌方中路=" + "/".join(mid_parts))
+        if other_parts:
+            segs.append("其余敌方=" + "、".join(other_parts))
+        return " | ".join(segs)
+
+    def _build_prompt(
+        self,
+        *,
+        snapshot: GameSnapshot,
+        trigger_reason: str,
+        screen_path: Path,
+        is_manual: bool,
+    ) -> str:
+        compact_json = json.dumps(snapshot.to_compact_dict(), ensure_ascii=False)
+        lines: list[str] = []
+
+        if self._turns_in_session == 0:
+            lines.append(
+                "你是一位王者段位英雄联盟异步视觉战术分析师。你会收到游戏全屏截图（包含主画面兵线/血蓝/眼位与右下角小地图）和同步的实时战况 JSON。\n"
+                "你的两项核心任务：\n"
+                "1. 【一分钟后的行动指导 (next_minute_action)】：看图存在数秒延迟，严禁给 10 秒内就过期的微操。必须给出【从现在起约 1 分钟后（未来 45~90 秒）】最该提前布局与执行的宏观行动（如提前控/推下波线回城补装、提前占小龙/巢虫/先锋河道视野、避开敌方强势时间窗转边线吃线、防绕后站位）。\n"
+                "2. 【敌方消失人员位置预测 (missing_prediction)】：重点预测**敌方打野与敌方中路**的位置与动向！\n"
+                "   - 先核对实时战况 JSON：已阵亡的英雄直接标明“复活中”，绝不猜测其在野区/河道。\n"
+                "   - 仔细观察右下角小地图：哪些敌方头像当前露头、哪些在战争迷雾中消失？结合当前游戏时间、野区刷新/资源倒计时、各路兵线推压深度、蓝红方地形与英雄游走特性，推断消失的敌方打野和中路最可能的位置与未来 1 分钟动向（若二者在小地图可见，说明其露头位置与下一步动向；若辅助等其他关键位也消失游走，可简短顺带）。\n"
+                "   - 推理使用“大概率/可能/疑似”等克制措辞，严禁把未看到的点位说成确定看见。\n"
+                "3. 【工具调用规则】先调用一次 read_file 读取下方提供的游戏截图路径（使用 medium 分辨率即可兼顾速度与小地图清晰度），看图后立刻输出精炼 JSON，不要多余推理。\n"
+                "4. 【字数控制】next_minute_action <= 34字；missing_prediction <= 46字（主次分明：打野、中路优先）；reason <= 36字；next_objective <= 10字。\n"
+                "5. 若敌方打野/中路动向与上次无明显变化且1分钟后节奏平稳（非手动触发），可设 should_notify=false；若存在 Gank/抓边/蹲草风险或关键资源提前布局窗口，设 should_notify=true 且 urgency='high'。"
+            )
+            if self._pregame_plan is not None and self._pregame_plan.role_identity:
+                p = self._pregame_plan
+                lines.append(
+                    f"【本局既定战术摘要】定位:{p.role_identity} | 记忆:{p.compact_memory or p.teamfight_plan}"
+                )
+            if self._last_summary:
+                lines.append(f"【上一轮视野预判】{self._last_summary}")
+
+        if is_manual:
+            lines.append("【阶段】玩家手动热键询问：必须结合截图给出 1 分钟后的行动指导和敌方打野/中路位置预测，设 should_notify=true。")
+
+        enemy_targets = self._format_enemy_key_targets(snapshot)
+        if enemy_targets:
+            lines.append(f"【重点追踪目标】{enemy_targets}")
+        lines.append(f"【触发原因】{trigger_reason}")
+        lines.append(
+            f"【全屏游戏截图路径】{screen_path.resolve()} "
+            "（请先用 read_file(medium分辨率) 查看主画面兵线/状态与右下角小地图，再立刻输出 JSON）"
+        )
+        lines.append(f"【实时战况JSON】{compact_json}")
+        return "\n".join(lines)
+
+
 def _parse_win_probability(raw: Any) -> int | None:
     if raw is None or isinstance(raw, bool):
         return None
@@ -985,4 +1209,25 @@ def _parse_json_fallback(text: str) -> dict[str, Any]:
         "direction": cleaned[:24],
         "reason": "",
         "next_objective": "",
+    }
+
+
+def _parse_vision_json_fallback(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
+    if fence:
+        cleaned = fence.group(1)
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    return {
+        "should_notify": bool(cleaned),
+        "urgency": "medium",
+        "next_minute_action": cleaned[:34],
+        "missing_prediction": "",
+        "reason": "",
+        "next_objective": "视野预判",
     }

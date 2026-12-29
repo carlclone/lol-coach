@@ -47,12 +47,21 @@ https_proxy = "http://127.0.0.1:7890"
 model = "gemini-4-hydrogen-low"
 # Optional model override for pre-game draft & tactical briefing (empty = reuse fast `model` to finish before dodge timer)
 opening_model = ""
+# Async screenshot vision analysis (1-min-ahead macro plan + missing enemy JG/Mid prediction)
+vision_enabled = true
+# Optional model override for async screenshot vision analysis (empty = reuse `model`)
+vision_model = ""
 timeout_sec = 25.0
 pregame_timeout_sec = 45.0
+vision_timeout_sec = 35.0
+# Suppress automatic vision callouts if inference latency exceeds this threshold (seconds)
+vision_max_stale_sec = 45.0
 # Rotate persistent stream-json session after N turns to prevent context bloat
 max_turns_per_session = 8
+vision_max_turns_per_session = 6
 frames_dir = "runtime/frames"
 schema_path = "config/decision_schema.json"
+vision_schema_path = "config/vision_schema.json"
 champ_pick_schema_path = "config/champ_pick_schema.json"
 pregame_plan_schema_path = "config/pregame_plan_schema.json"
 # Keep false by default; workspace read_file is auto-allowed in headless mode

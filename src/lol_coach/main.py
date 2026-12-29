@@ -15,10 +15,12 @@ from lol_coach.agy_bridge import (
     AgyAuthError,
     AgyCoachSession,
     AgyPreGameAdvisor,
+    AgyVisionSession,
     ChampPickAdvice,
     ChampRecommendation,
     CoachDecision,
     PreGamePlan,
+    VisionAnalysis,
 )
 from lol_coach.archive import MatchArchiveManager
 from lol_coach.collector import (
@@ -109,6 +111,23 @@ def _check_decision_staleness(
     return ""
 
 
+def _check_vision_staleness(
+    after_snap: GameSnapshot | None,
+    vision: VisionAnalysis,
+    *,
+    is_manual: bool = False,
+    max_stale_sec: float = 45.0,
+) -> str:
+    """Return a non-empty reason if an async vision analysis has gone stale before display."""
+    if after_snap is not None and after_snap.game_ended:
+        return "对局已结束"
+    if is_manual:
+        return ""
+    if vision.duration_sec > max_stale_sec:
+        return f"视觉分析耗时过长({vision.duration_sec:.1f}s>{max_stale_sec:.0f}s)"
+    return ""
+
+
 def _log_champ_picks(advice: ChampPickAdvice) -> None:
     rec_text = " | ".join(f"{r.champion}({r.reason})" for r in advice.recommendations)
     unfam_text = " | ".join(f"{r.champion}({r.reason})" for r in advice.unfamiliar_recommendations)
@@ -192,6 +211,7 @@ class LiveCoachRunner:
             matchup_stats=self._matchup_stats,
         )
         self._session = AgyCoachSession(cfg.agy, cwd=cfg.root_dir)
+        self._vision_session = AgyVisionSession(cfg.agy, cwd=cfg.root_dir)
         self._archive = MatchArchiveManager(cfg.archive, cfg.agy)
         self._hotkey_listener: keyboard.Listener | None = None
         self._last_pick_fp = ""
@@ -210,12 +230,12 @@ class LiveCoachRunner:
         self._pick_lock = threading.Lock()
         self._pick_in_flight = False
         self._pending_pick: tuple[ChampSelectSnapshot, bool] | None = None
+        self._vision_gen = 0
+        self._vision_lock = threading.Lock()
+        self._vision_in_flight = False
+        self._pending_vision: tuple[GameSnapshot, str, Path, bool] | None = None
         self._in_game_lineup_profiles: dict[str, list[str]] | None = None
         self._last_live_champion: str = ""
-        self._ready_check_warmed = False
-        self._pick_session_closed_for_stage2 = False
-        self._in_game = False
-        self._missed_polls = 0
 
     def start_background(self) -> threading.Thread:
         self._start_hotkey_listener()
@@ -236,13 +256,147 @@ class LiveCoachRunner:
                 self._hotkey_listener.stop()
             except Exception:
                 pass
+        self._cancel_pending_vision()
         self._archive.finish_match(end_reason="interrupted")
         self._pregame_advisor.close()
         self._matchup_stats.close()
         self._session.close()
+        self._vision_session.close()
         self._collector.close()
         self._lcu.close()
         self._overlay.stop()
+
+    def _cancel_pending_vision(self) -> None:
+        with self._vision_lock:
+            self._vision_gen += 1
+            self._pending_vision = None
+
+    def _dispatch_vision_analysis(
+        self,
+        *,
+        snapshot: GameSnapshot,
+        trigger_reason: str,
+        screen_path: Path,
+        is_manual: bool,
+    ) -> None:
+        if not self._cfg.agy.vision_enabled or not screen_path.exists():
+            return
+        with self._vision_lock:
+            gen = self._vision_gen
+            if self._vision_in_flight:
+                self._pending_vision = (snapshot, trigger_reason, screen_path, is_manual)
+                return
+            self._vision_in_flight = True
+
+        threading.Thread(
+            target=self._run_vision_worker,
+            args=(snapshot, trigger_reason, screen_path, is_manual, gen),
+            daemon=True,
+            name="vision-worker",
+        ).start()
+
+    def _run_vision_worker(
+        self,
+        snapshot: GameSnapshot,
+        trigger_reason: str,
+        screen_path: Path,
+        is_manual: bool,
+        gen: int,
+    ) -> None:
+        cur_snap = snapshot
+        cur_reason = trigger_reason
+        cur_screen = screen_path
+        cur_manual = is_manual
+        cur_gen = gen
+        try:
+            while not self._stop_event.is_set():
+                if cur_screen.exists():
+                    game_time_str = format_game_time(cur_snap.game_time)
+                    try:
+                        vision = self._vision_session.analyze(
+                            snapshot=cur_snap,
+                            trigger_reason=cur_reason,
+                            screen_path=cur_screen,
+                            is_manual=cur_manual,
+                        )
+                    except AgyAuthError as exc:
+                        logger.error("Async vision auth error: %s", exc)
+                        break
+                    except Exception as exc:
+                        logger.exception("Async vision analysis failed: %s", exc)
+                        vision = None
+
+                    with self._vision_lock:
+                        gen_stale = cur_gen != self._vision_gen or not self._in_game
+
+                    if not gen_stale and vision is not None:
+                        stale_reason = ""
+                        if not vision.raw_error and vision.should_notify and (
+                            vision.next_minute_action or vision.missing_prediction
+                        ):
+                            latest_snap = self._collector.fetch()
+                            stale_reason = _check_vision_staleness(
+                                latest_snap,
+                                vision,
+                                is_manual=cur_manual,
+                                max_stale_sec=self._cfg.agy.vision_max_stale_sec,
+                            )
+                            if stale_reason:
+                                logger.info(
+                                    "[%s] Suppressed stale vision analysis (%s, %.1fs): %s",
+                                    game_time_str,
+                                    stale_reason,
+                                    vision.duration_sec,
+                                    vision.next_minute_action,
+                                )
+                                vision.should_notify = False
+
+                        self._archive.record_vision_analysis(
+                            snapshot=cur_snap,
+                            trigger_reason=cur_reason,
+                            vision=vision,
+                            screen_path=cur_screen,
+                            is_manual=cur_manual,
+                            stale_reason=stale_reason,
+                        )
+
+                        if vision.raw_error:
+                            logger.warning("Async vision returned error: %s", vision.raw_error)
+                        else:
+                            logger.info(
+                                "[%s] Vision (notify=%s, urgency=%s, %.1fs): [%s] 1分钟后: %s | 敌方去向: %s | %s",
+                                game_time_str,
+                                vision.should_notify,
+                                vision.urgency,
+                                vision.duration_sec,
+                                vision.next_objective or "视野预判",
+                                vision.next_minute_action,
+                                vision.missing_prediction,
+                                vision.reason,
+                            )
+                            if vision.should_notify and (
+                                vision.next_minute_action or vision.missing_prediction
+                            ):
+                                self._vision_session.mark_notified(
+                                    vision.next_minute_action,
+                                    vision.missing_prediction,
+                                )
+                                self._overlay.show_vision_analysis(vision, game_time_str)
+
+                with self._vision_lock:
+                    pending = self._pending_vision
+                    self._pending_vision = None
+                    if (
+                        pending is None
+                        or cur_gen != self._vision_gen
+                        or not self._in_game
+                        or self._stop_event.is_set()
+                    ):
+                        break
+                    cur_snap, cur_reason, cur_screen, cur_manual = pending
+        finally:
+            with self._vision_lock:
+                self._vision_in_flight = False
 
     def _start_hotkey_listener(self) -> None:
         hotkey_name = self._cfg.trigger.hotkey.strip()
@@ -502,12 +656,19 @@ class LiveCoachRunner:
                     draft=draft,
                 )
                 self._session.set_pregame_plan(plan)
+                self._vision_session.set_pregame_plan(plan)
                 self._overlay.show_pregame_plan(plan, champion=draft.my_champion)
                 threading.Thread(
                     target=self._session.warm_session,
                     daemon=True,
                     name="ingame-warm",
                 ).start()
+                if self._cfg.agy.vision_enabled:
+                    threading.Thread(
+                        target=self._vision_session.warm_session,
+                        daemon=True,
+                        name="vision-warm",
+                    ).start()
 
     def _run_loop(self) -> None:
         logger.info(
@@ -546,6 +707,7 @@ class LiveCoachRunner:
                         self._last_plan_fp = ""
                         self._last_live_champion = ""
                         self._in_game_lineup_profiles = None
+                        self._cancel_pending_vision()
                         self._archive.finish_match(
                             end_reason="client_disconnected",
                             fallback_result=fallback_result,
@@ -553,6 +715,7 @@ class LiveCoachRunner:
                         self._trigger.reset()
                         self._capturer.reset()
                         self._session.reset_match(keep_pregame_plan=False)
+                        self._vision_session.reset_match(keep_pregame_plan=False)
                         self._overlay.clear_pregame_plan()
                         self._overlay.hide()
                     self._stop_event.wait(1.0)
@@ -584,12 +747,20 @@ class LiveCoachRunner:
                 self._trigger.reset()
                 self._capturer.reset()
                 # Preserve pre-game tactical plan and any pre-warmed 0-turn session before warming!
+                self._cancel_pending_vision()
                 self._session.reset_match(keep_pregame_plan=True)
+                self._vision_session.reset_match(keep_pregame_plan=True)
                 threading.Thread(
                     target=self._session.warm_session,
                     daemon=True,
                     name="ingame-warm",
                 ).start()
+                if self._cfg.agy.vision_enabled:
+                    threading.Thread(
+                        target=self._vision_session.warm_session,
+                        daemon=True,
+                        name="vision-warm",
+                    ).start()
                 self._in_game_lineup_profiles = None
                 if self._cfg.pregame.enabled and self._cfg.pregame.analyze_teammates:
                     try:
@@ -597,6 +768,7 @@ class LiveCoachRunner:
                     except Exception as exc:
                         logger.debug("Failed to fetch in-game lineup profiles via LCU: %s", exc)
                 self._session.set_lineup_profiles(self._in_game_lineup_profiles)
+                self._vision_session.set_lineup_profiles(self._in_game_lineup_profiles)
                 self._archive.start_live_match(snap)
                 if self._in_game_lineup_profiles:
                     self._archive.record_lineup_profiles(self._in_game_lineup_profiles)
@@ -632,10 +804,12 @@ class LiveCoachRunner:
                 self._last_pick_fp = ""
                 self._last_plan_fp = ""
                 self._in_game_lineup_profiles = None
+                self._cancel_pending_vision()
                 self._archive.finish_match(end_reason="game_end", final_snapshot=snap)
                 self._trigger.reset()
                 self._capturer.reset()
                 self._session.reset_match(keep_pregame_plan=False)
+                self._vision_session.reset_match(keep_pregame_plan=False)
                 self._overlay.clear_pregame_plan()
                 self._overlay.hide()
                 self._stop_event.wait(3.0)
@@ -666,6 +840,7 @@ class LiveCoachRunner:
                                 snapshot=snap,
                             )
                             self._session.set_pregame_plan(plan)
+                            self._vision_session.set_pregame_plan(plan)
                             self._overlay.show_pregame_plan(
                                 plan,
                                 champion=snap.active_champion,
@@ -684,11 +859,18 @@ class LiveCoachRunner:
                 if decision_trigger.is_manual and self._cfg.overlay.show_manual_thinking:
                     self._overlay.show_status("正在分析下一步宏观节奏...", duration_sec=6.0)
 
-                # Capture full-screen frame for post-match review archive (in-game AI uses fast data-only mode)
+                # Capture full-screen frame for post-match review & async vision analysis
                 screen_path = self._capturer.capture_for_analysis(
                     game_time_sec=snap.game_time,
                     force=decision_trigger.is_manual,
                 )
+                if screen_path is not None and self._cfg.agy.vision_enabled:
+                    self._dispatch_vision_analysis(
+                        snapshot=snap,
+                        trigger_reason=decision_trigger.reason,
+                        screen_path=screen_path,
+                        is_manual=decision_trigger.is_manual,
+                    )
                 try:
                     coach_decision = self._session.analyze(
                         snapshot=snap,
