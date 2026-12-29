@@ -4,11 +4,21 @@
   const state = {
     matches: [],
     summary: { total_matches: 0, total_analyses: 0, total_frames: 0, wins: 0, losses: 0, in_progress: 0 },
+    reviewStats: {
+      recent_window: 0,
+      recent_reviewed: 0,
+      recent_rate_pct: 0,
+      target_pct: 50,
+      meets_target: false,
+      top_death_tags: [],
+    },
+    learningGoals: [],
+    deathCauseTags: ["没看打野", "努力过度", "技能CD误判", "贪线贪镀层", "团战站位", "情绪上头"],
     matchesDir: "",
     selectedMatchId: null,
     selectedDetail: null,
-    activeTab: "overview", // overview | timeline | pregame | scoreboard | markdown
-    listFilter: "all", // all | live | win | lose | frames
+    activeTab: "overview", // overview | review | timeline | pregame | scoreboard | markdown
+    listFilter: "all", // all | unreviewed | live | win | lose | frames
     listSearch: "",
     timelineFilter: "all", // all | notified | manual | frames | silent | error
     timelineSearch: "",
@@ -212,11 +222,17 @@
     const data = await api("/api/matches");
     state.matches = data.matches || [];
     state.summary = data.summary || state.summary;
+    state.reviewStats = data.review_stats || state.reviewStats;
+    state.learningGoals = data.learning_goals || [];
+    if (Array.isArray(data.death_cause_tags) && data.death_cause_tags.length) {
+      state.deathCauseTags = data.death_cause_tags;
+    }
     state.matchesDir = data.matches_dir || "";
 
     $("kpi-total-matches").textContent = String(state.summary.total_matches || 0);
     $("kpi-total-analyses").textContent = String(state.summary.total_analyses || 0);
     $("kpi-total-frames").textContent = String(state.summary.total_frames || 0);
+    renderMindsetStrip();
 
     if (state.matches.length === 0) {
       state.selectedMatchId = null;
@@ -242,9 +258,52 @@
     }
   }
 
+  function renderMindsetStrip() {
+    const rs = state.reviewStats || {};
+    const rateEl = $("mindset-review-rate");
+    if (rateEl) {
+      const win = rs.recent_window || 0;
+      const rev = rs.recent_reviewed || 0;
+      const pct = rs.recent_rate_pct || 0;
+      const target = rs.target_pct || 50;
+      rateEl.textContent = win > 0 ? `${pct}% (${rev}/${win}) · 目标≥${target}%` : "暂无已完赛对局";
+      rateEl.classList.toggle("met", Boolean(rs.meets_target));
+    }
+
+    const tagsEl = $("mindset-top-tags");
+    if (tagsEl) {
+      const topTags = rs.top_death_tags || [];
+      if (!topTags.length) {
+        tagsEl.innerHTML = `<span class="muted" style="font-size:11px">完成死亡复盘后将统计高频可控失误 Top 3</span>`;
+      } else {
+        tagsEl.innerHTML = topTags
+          .map((t) => `<span class="tag tag-lose">${esc(t.tag)} ×${t.count}</span>`)
+          .join("");
+      }
+    }
+
+    const goalsEl = $("mindset-goals-display");
+    if (goalsEl) {
+      const goals = state.learningGoals || [];
+      if (!goals.length) {
+        goalsEl.innerHTML = `<span class="muted" style="font-size:11.5px">未设定（建议每局设 1~2 个刻意练习目标）</span>`;
+      } else {
+        goalsEl.innerHTML = goals
+          .map((g, i) => `<div class="mindset-goal-item">${i + 1}. ${esc(g)}</div>`)
+          .join("");
+      }
+    }
+  }
+
   function getFilteredMatches() {
     const q = state.listSearch.trim().toLowerCase();
     return state.matches.filter((m) => {
+      if (
+        state.listFilter === "unreviewed" &&
+        (m.reviewed || !["completed", "interrupted"].includes(m.status))
+      ) {
+        return false;
+      }
       if (state.listFilter === "live" && !["pregame", "in_game"].includes(m.status)) return false;
       if (state.listFilter === "win" && String(m.result || "").toLowerCase() !== "win") return false;
       if (state.listFilter === "lose" && !["lose", "loss"].includes(String(m.result || "").toLowerCase())) {
@@ -309,7 +368,13 @@
             </div>
             <div class="match-item-mid" style="margin-top:3px;color:var(--text-muted)">
               <span>${esc(formatShortDate(m.created_at))}</span>
-              <span>${esc(m.score || "")}</span>
+              <span>${
+                m.reviewed
+                  ? `<span style="color:#34d399;font-weight:600">✓ 已复盘</span>`
+                  : ["completed", "interrupted"].includes(m.status)
+                  ? `<span style="color:#fbbf24">待复盘</span>`
+                  : esc(m.score || "")
+              }</span>
             </div>
             ${preview}
           </button>
@@ -384,8 +449,11 @@
       stats.error_count || 0
     } · 均耗 ${Number(stats.avg_latency_sec || 0).toFixed(2)}s`;
 
+    const deathAnalyses = analyses.filter((a) => a.is_death);
+    const isReviewed = Boolean(d.review && d.review.reviewed);
     const tabs = [
       { id: "overview", label: "复盘总览" },
+      { id: "review", label: `死亡复盘${isReviewed ? " ✓" : deathAnalyses.length ? ` (${deathAnalyses.length})` : ""}` },
       { id: "timeline", label: `局中时间线 (${analyses.length})` },
       { id: "pregame", label: `局前 BP 与战术` },
       { id: "scoreboard", label: "双方战绩表" },
@@ -404,6 +472,8 @@
         </section>
         ${summary ? `<section class="section-block"><div class="section-header"><h3 class="section-title">${d.final_summary ? "最终阵容与战绩" : "开局双方阵容"}</h3></div>${renderScoreboardHtml(summary, player.champion)}</section>` : ""}
       `;
+    } else if (state.activeTab === "review") {
+      tabBodyHtml = renderDeathReviewHtml(d, deathAnalyses);
     } else if (state.activeTab === "timeline") {
       tabBodyHtml = `
         <section class="section-block">
@@ -500,6 +570,162 @@
     `;
 
     bindDetailEvents();
+  }
+
+  function renderDeathReviewHtml(detail, deathAnalyses) {
+    const review = detail.review || {};
+    const tagsPool =
+      (Array.isArray(detail.death_cause_tags) && detail.death_cause_tags.length
+        ? detail.death_cause_tags
+        : state.deathCauseTags) || [];
+    const matchGoals =
+      Array.isArray(detail.learning_goals) && detail.learning_goals.length
+        ? detail.learning_goals
+        : state.learningGoals || [];
+    const currentRating = review.goal_rating || "";
+    const primaryTags = new Set(review.primary_tags || []);
+    const notesByIndex = new Map();
+    for (const dn of review.death_notes || []) {
+      notesByIndex.set(Number(dn.index), dn);
+    }
+
+    const deathsHtml = deathAnalyses.length
+      ? deathAnalyses
+          .map((item) => {
+            const dec = item.decision || {};
+            const snap = item.snapshot || {};
+            const saved = notesByIndex.get(Number(item.index)) || { tags: [], note: "" };
+            const savedTags = new Set(saved.tags || []);
+            const hasPre = Boolean(item.pre_death_screenshot_exists && item.pre_death_screenshot_url);
+            const hasDeath = Boolean(item.screenshot_exists && item.screenshot_url);
+
+            const shotsHtml =
+              hasPre || hasDeath
+                ? `
+                  <div class="death-shots-grid">
+                    ${
+                      hasPre
+                        ? `
+                          <div class="death-shot-box">
+                            <div class="death-shot-label">死前关键画面 (${esc(item.pre_death_game_time || "阵亡前")})</div>
+                            <button class="thumb-btn" type="button" data-open-url="${esc(item.pre_death_screenshot_url)}" data-open-title="死前画面 [${esc(item.pre_death_game_time || item.game_time)}]" data-open-caption="${esc(dec.direction || "阵亡前 5~10 秒关键站位与小地图")}">
+                              <img src="${esc(item.pre_death_screenshot_url)}" alt="死前画面" loading="lazy" />
+                              <div class="thumb-overlay">点击放大看打野位置与站位</div>
+                            </button>
+                          </div>
+                        `
+                        : ""
+                    }
+                    ${
+                      hasDeath
+                        ? `
+                          <div class="death-shot-box">
+                            <div class="death-shot-label" style="color:#fda4af">阵亡瞬间 (${esc(item.game_time || "--:--")})</div>
+                            <button class="thumb-btn" type="button" data-open-url="${esc(item.screenshot_url)}" data-open-title="阵亡瞬间 [${esc(item.game_time || "--:--")}]" data-open-caption="${esc(dec.direction || item.trigger_reason || "")}">
+                              <img src="${esc(item.screenshot_url)}" alt="阵亡画面" loading="lazy" />
+                              <div class="thumb-overlay">点击放大查看</div>
+                            </button>
+                          </div>
+                        `
+                        : ""
+                    }
+                  </div>
+                `
+                : `<div class="muted" style="font-size:12px;margin:6px 0">该次阵亡未归档截图</div>`;
+
+            return `
+              <div class="death-item-card" data-death-index="${item.index}" data-death-time="${esc(item.game_time || "")}">
+                <div class="analysis-head">
+                  <span class="time-pill">阵亡 #${item.index} · ${esc(item.game_time || "--:--")}</span>
+                  ${snap.score ? `<span class="tag tag-neutral">${esc(snap.score)} (差 ${formatGoldDiff(snap.item_gold_diff)})</span>` : ""}
+                  ${dec.direction ? `<span class="tag tag-medium">AI建议: ${esc(dec.direction)}</span>` : ""}
+                </div>
+                ${shotsHtml}
+                <div class="muted" style="font-size:12px;margin-top:6px">这波阵亡的可控失误原因（只找自身可控因素）：</div>
+                <div class="tag-toggle-group">
+                  ${tagsPool
+                    .map(
+                      (tag) =>
+                        `<button class="tag-toggle death-tag-btn ${savedTags.has(tag) ? "active" : ""}" type="button" data-tag="${esc(
+                          tag
+                        )}">${esc(tag)}</button>`
+                    )
+                    .join("")}
+                </div>
+                <input
+                  class="form-input form-input-sm death-note-input"
+                  type="text"
+                  placeholder="一句话复盘：如果重来，3 秒前我应该怎么做？"
+                  value="${esc(saved.note || "")}"
+                />
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="muted" style="padding:8px 0">本局未记录阵亡触发点（可能为 0 死亡或阵亡处于冷却期），仍可在下方完成本局学习目标与四步法复盘。</div>`;
+
+    return `
+      <div class="review-panel" id="death-review-form">
+        <div class="review-card">
+          <div class="review-card-head">
+            <div>
+              <h3 class="section-title">1. 本局学习目标完成度（Process &gt; LP）</h3>
+              <div class="muted" style="font-size:12px;margin-top:4px">
+                ${
+                  matchGoals.length
+                    ? `本局目标：${matchGoals.map((g, i) => `${i + 1}) ${esc(g)}`).join(" ； ")}`
+                    : "本局未设定学习目标（可在左侧面板设定 1~2 条，下局自动注入局前与局中教练）"
+                }
+              </div>
+            </div>
+            ${review.reviewed ? `<span class="tag tag-win">已复盘 · ${esc(formatShortDate(review.reviewed_at))}</span>` : `<span class="tag tag-warn">待复盘</span>`}
+          </div>
+          <div class="rating-group" id="review-rating-group">
+            <button class="rating-btn ${currentRating === "done" ? "active" : ""}" type="button" data-rating="done">✓ 已做到</button>
+            <button class="rating-btn ${currentRating === "partial" ? "active" : ""}" type="button" data-rating="partial">◐ 部分做到</button>
+            <button class="rating-btn ${currentRating === "missed" ? "active" : ""}" type="button" data-rating="missed">✕ 未做到</button>
+          </div>
+        </div>
+
+        <div class="review-card">
+          <div class="review-card-head">
+            <h3 class="section-title">2. 阵亡与关键失误复盘（共 ${deathAnalyses.length} 次记录 · 精彩操作不复盘）</h3>
+          </div>
+          ${deathsHtml}
+        </div>
+
+        <div class="review-card">
+          <div class="review-card-head">
+            <h3 class="section-title">3. 四步法总结 → 转化为下一局学习目标</h3>
+          </div>
+          <div class="muted" style="font-size:12px;margin-bottom:6px">本局主要可控失误标签（将计入左侧高频失误 Top 3）：</div>
+          <div class="tag-toggle-group" id="review-primary-tags">
+            ${tagsPool
+              .map(
+                (tag) =>
+                  `<button class="tag-toggle primary-tag-btn ${primaryTags.has(tag) ? "active" : ""}" type="button" data-tag="${esc(
+                    tag
+                  )}">${esc(tag)}</button>`
+              )
+              .join("")}
+          </div>
+          <div class="form-field" style="margin-top:10px">
+            <label for="review-takeaway-input">下局改进动作（一句话，越具体越易形成肌肉记忆）</label>
+            <input
+              id="review-takeaway-input"
+              class="form-input"
+              type="text"
+              placeholder="例如：3:15 前插河道眼，没看到敌方打野露头不过河道中线"
+              value="${esc(review.next_game_takeaway || "")}"
+            />
+          </div>
+          <div class="review-actions-bar">
+            <button class="btn btn-gold" id="btn-save-review" type="button">保存复盘</button>
+            <button class="btn btn-primary" id="btn-save-review-as-goal" type="button">保存并设为下局学习目标</button>
+          </div>
+        </div>
+      </div>
+    `;
   }
 
   function renderPlanCardHtml(plan, champ) {
@@ -933,9 +1159,107 @@
         openLightboxForAnalysisIndex(idx);
       });
     });
+
+    document.querySelectorAll("[data-open-url]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        openLightboxSingle(
+          btn.dataset.openUrl,
+          btn.dataset.openTitle || "复盘画面",
+          btn.dataset.openCaption || ""
+        );
+      });
+    });
+
+    // Death review form interactions
+    const reviewForm = $("death-review-form");
+    if (reviewForm) {
+      reviewForm.querySelectorAll(".rating-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          reviewForm.querySelectorAll(".rating-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        });
+      });
+
+      reviewForm.querySelectorAll(".tag-toggle").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          btn.classList.toggle("active");
+          if (btn.classList.contains("death-tag-btn") && btn.classList.contains("active")) {
+            const tag = btn.dataset.tag;
+            const primaryBtn = reviewForm.querySelector(`.primary-tag-btn[data-tag="${CSS.escape(tag)}"]`);
+            if (primaryBtn) primaryBtn.classList.add("active");
+          }
+        });
+      });
+
+      const submitReview = async (setAsNextGoal) => {
+        const activeRating = reviewForm.querySelector(".rating-btn.active");
+        const goalRating = activeRating ? activeRating.dataset.rating : "";
+        const primaryTags = Array.from(reviewForm.querySelectorAll(".primary-tag-btn.active")).map(
+          (b) => b.dataset.tag
+        );
+        const deathNotes = Array.from(reviewForm.querySelectorAll(".death-item-card")).map((card) => ({
+          index: Number(card.dataset.deathIndex || 0),
+          game_time: card.dataset.deathTime || "",
+          tags: Array.from(card.querySelectorAll(".death-tag-btn.active")).map((b) => b.dataset.tag),
+          note: (card.querySelector(".death-note-input")?.value || "").trim(),
+        }));
+        const takeaway = ($("review-takeaway-input")?.value || "").trim();
+
+        const btn1 = $("btn-save-review");
+        const btn2 = $("btn-save-review-as-goal");
+        if (btn1) btn1.disabled = true;
+        if (btn2) btn2.disabled = true;
+        try {
+          const res = await api(`/api/matches/${encodeURIComponent(state.selectedMatchId)}/review`, {
+            method: "POST",
+            body: JSON.stringify({
+              goal_rating: goalRating,
+              primary_tags: primaryTags,
+              death_notes: deathNotes,
+              next_game_takeaway: takeaway,
+              set_as_next_goal: setAsNextGoal,
+            }),
+          });
+          state.selectedDetail = res.match;
+          await refreshMatches({ keepSelection: true, reloadDetail: false });
+          renderMatchDetail();
+          if (res.goals_updated) {
+            showToast("复盘已保存，并已将改进动作设为下局学习目标！");
+          } else {
+            showToast("死亡复盘已保存到 match.json 与 report.md");
+          }
+        } catch (err) {
+          showToast(err.message, "err");
+        } finally {
+          if (btn1) btn1.disabled = false;
+          if (btn2) btn2.disabled = false;
+        }
+      };
+
+      $("btn-save-review")?.addEventListener("click", () => submitReview(false));
+      $("btn-save-review-as-goal")?.addEventListener("click", () => submitReview(true));
+    }
   }
 
   // ---------------- Interactive Screenshot Lightbox ----------------
+
+  function openLightboxSingle(url, title, caption) {
+    if (!url) return;
+    state.lightbox.items = [
+      {
+        index: 0,
+        game_time: "",
+        screenshot_url: url,
+        screenshot_filename: title,
+        decision: { direction: caption, reason: "" },
+        trigger_reason: "",
+      },
+    ];
+    state.lightbox.index = 0;
+    state.lightbox.open = true;
+    resetLightboxTransform("fit");
+    renderLightbox();
+    $("lightbox").classList.remove("hidden");
+  }
 
   function openLightboxForAnalysisIndex(analysisIndex) {
     if (!state.selectedDetail) return;
@@ -1121,6 +1445,7 @@
         $("cfg-lol-foreground").checked = Boolean(cfg.only_when_lol_foreground);
         $("cfg-archive-enabled").checked = Boolean(cfg.archive_enabled);
         $("cfg-archive-frames").checked = Boolean(cfg.archive_frames);
+        $("cfg-pre-death-buffer").checked = cfg.pre_death_buffer_enabled !== false;
         $("settings-config-path").textContent = cfg.config_path || "config/settings.toml";
 
         const running = Boolean(data.coach_running);
@@ -1150,6 +1475,7 @@
           only_when_lol_foreground: $("cfg-lol-foreground").checked,
           archive_enabled: $("cfg-archive-enabled").checked,
           archive_frames: $("cfg-archive-frames").checked,
+          pre_death_buffer_enabled: $("cfg-pre-death-buffer").checked,
           restart_coach: restartCoach,
         };
         const res = await api("/api/config", {
@@ -1183,6 +1509,46 @@
     $("btn-settings-save-restart").addEventListener("click", () => submitSettings(true));
     $("settings-modal").addEventListener("click", (e) => {
       if (e.target === $("settings-modal")) closeSettingsModal();
+    });
+
+    // Inline Learning Goals Editor (Sidebar)
+    $("btn-goals-edit-toggle").addEventListener("click", () => {
+      const editor = $("mindset-goals-editor");
+      const opening = editor.classList.contains("hidden");
+      if (opening) {
+        $("goal-input-1").value = state.learningGoals[0] || "";
+        $("goal-input-2").value = state.learningGoals[1] || "";
+      }
+      editor.classList.toggle("hidden", !opening);
+      $("mindset-goals-display").classList.toggle("hidden", opening);
+    });
+    $("btn-goals-cancel").addEventListener("click", () => {
+      $("mindset-goals-editor").classList.add("hidden");
+      $("mindset-goals-display").classList.remove("hidden");
+    });
+    $("btn-goals-save").addEventListener("click", async () => {
+      const goals = [$("goal-input-1").value.trim(), $("goal-input-2").value.trim()].filter(Boolean);
+      const btn = $("btn-goals-save");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/mindset/goals", {
+          method: "POST",
+          body: JSON.stringify({ learning_goals: goals }),
+        });
+        state.learningGoals = res.learning_goals || [];
+        renderMindsetStrip();
+        $("mindset-goals-editor").classList.add("hidden");
+        $("mindset-goals-display").classList.remove("hidden");
+        showToast(
+          res.restart_required
+            ? "学习目标已保存，重启实时教练后同步到游戏内浮窗"
+            : "学习目标已保存，下局自动注入局前与局中教练"
+        );
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
     });
 
     $("btn-create-demo").addEventListener("click", async () => {

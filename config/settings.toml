@@ -138,3 +138,13 @@ backup_count = 3
 host = "127.0.0.1"
 port = 8765
 auto_open_browser = true
+
+[mindset]
+# Per-game learning objectives (1-2 goals, Coach Curtis process-first loop)
+learning_goals = []
+# Keep a lightweight in-memory ring buffer of recent frames to capture 5-10s before death for review
+pre_death_buffer_enabled = true
+pre_death_buffer_interval_sec = 5.0
+pre_death_buffer_size = 3
+# Target post-match review rate (%)
+review_rate_target_pct = 50

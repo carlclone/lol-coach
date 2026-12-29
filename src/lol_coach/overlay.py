@@ -103,9 +103,15 @@ def _dodge_color(dodge_advice: str, win_prob: int | None) -> str:
 class ClickThroughOverlay:
     """Borderless, always-on-top, click-through floating overlay for pre-game cards & in-game macro bar."""
 
-    def __init__(self, cfg: OverlayConfig, plan_hotkey: str = "f7") -> None:
+    def __init__(
+        self,
+        cfg: OverlayConfig,
+        plan_hotkey: str = "f7",
+        learning_goals: list[str] | None = None,
+    ) -> None:
         self._cfg = cfg
         self._plan_hotkey = plan_hotkey.strip().upper()
+        self._learning_goals: list[str] = [g.strip() for g in (learning_goals or []) if g.strip()]
         self._cmd_q: queue.Queue[_OverlayCommand] = queue.Queue()
         self._root: tk.Tk | None = None
         self._hide_after_id: str | None = None
@@ -718,6 +724,8 @@ class ClickThroughOverlay:
             self._meta_lbl.configure(text=f"{plan.duration_sec:.1f}s" if plan.duration_sec > 0 else "")
 
         plan_rows: list[tuple[str, str, str]] = []
+        if self._learning_goals:
+            plan_rows.append(("学习目标", "#2DD4BF", " · ".join(self._learning_goals)))
         wr_text = _format_winrate_row(plan.win_probability, plan.winrate_assessment)
         if wr_text:
             plan_rows.append(("胜算评估", _winrate_color(plan.win_probability), wr_text))
@@ -773,6 +781,32 @@ class ClickThroughOverlay:
         if self._detail_frame is not None:
             self._clear_details()
             wrap = max(280, self._cfg.width - 135)
+
+            # Section 0: Active Learning Goals (Curtis process anchor)
+            if self._learning_goals:
+                row = tk.Frame(self._detail_frame, bg="#0B1220")
+                row.pack(fill="x", anchor="w", pady=(2, 2))
+                tk.Label(
+                    row,
+                    text="学习目标",
+                    bg="#0D2B30",
+                    fg="#2DD4BF",
+                    font=(self._cfg.font_family, 8, "bold"),
+                    padx=5,
+                    pady=1,
+                    width=10,
+                    anchor="center",
+                ).pack(side="left", padx=(0, 8), anchor="n")
+                tk.Label(
+                    row,
+                    text=" · ".join(self._learning_goals),
+                    bg="#0B1220",
+                    fg="#CCFBF1",
+                    font=(self._cfg.font_family, 9, "bold"),
+                    anchor="w",
+                    justify="left",
+                    wraplength=wrap,
+                ).pack(side="left", fill="x", expand=True)
 
             # Section 1: Pinned Pre-game Tactical Plan (if available)
             if plan is not None:

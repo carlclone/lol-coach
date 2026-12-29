@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections import deque
 import ctypes
+import io
 import logging
 from pathlib import Path
 import time
@@ -8,7 +10,7 @@ import time
 import mss
 from PIL import Image, ImageDraw
 
-from lol_coach.config import CaptureConfig, DisplayConfig
+from lol_coach.config import CaptureConfig, DisplayConfig, MindsetConfig
 
 logger = logging.getLogger(__name__)
 
@@ -43,11 +45,16 @@ class ScreenCapturer:
         display_cfg: DisplayConfig,
         capture_cfg: CaptureConfig,
         frames_dir: Path,
+        mindset_cfg: MindsetConfig | None = None,
     ) -> None:
         self._display_cfg = display_cfg
         self._cfg = capture_cfg
         self._frames_dir = frames_dir
         self._frames_dir.mkdir(parents=True, exist_ok=True)
+        self._mindset = mindset_cfg or MindsetConfig()
+        buf_size = max(1, int(self._mindset.pre_death_buffer_size))
+        self._ring_buffer: deque[tuple[float, bytes]] = deque(maxlen=buf_size)
+        self._last_buffer_mono: float = 0.0
 
     def _capture_fullscreen(self) -> Image.Image:
         with mss.mss() as sct:
@@ -75,12 +82,79 @@ class ScreenCapturer:
             logger.warning("Screen capture failed; continuing without frame: %s", exc)
             return None
 
+    def maybe_buffer_frame(self, game_time_sec: float, *, force: bool = False) -> bool:
+        """Silently cache a recent full-screen JPEG in RAM so death reviews have pre-death context."""
+        if not self._mindset.pre_death_buffer_enabled:
+            return False
+        now = time.monotonic()
+        interval = max(1.0, float(self._mindset.pre_death_buffer_interval_sec))
+        if not force and self._last_buffer_mono > 0.0 and (now - self._last_buffer_mono) < interval:
+            return False
+        if not force and self._cfg.only_when_lol_foreground and not is_lol_foreground():
+            return False
+
+        try:
+            img = self._capture_fullscreen()
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=self._cfg.jpeg_quality, optimize=True)
+            self._ring_buffer.append((float(game_time_sec), buf.getvalue()))
+            self._last_buffer_mono = now
+            return True
+        except Exception as exc:
+            logger.debug("Pre-death ring buffer capture skipped: %s", exc)
+            return False
+
+    def save_pre_death_frame(
+        self,
+        death_game_time_sec: float,
+        *,
+        min_lookback_sec: float = 3.0,
+        max_lookback_sec: float = 20.0,
+    ) -> tuple[Path | None, float | None]:
+        """Persist the best buffered frame from 3-20s before death for post-game death review."""
+        if not self._ring_buffer:
+            return None, None
+
+        candidates = list(self._ring_buffer)
+        chosen: tuple[float, bytes] | None = None
+        # Prefer the most recent frame that is at least min_lookback_sec before death
+        for ts, raw_bytes in reversed(candidates):
+            delta = death_game_time_sec - ts
+            if min_lookback_sec <= delta <= max_lookback_sec:
+                chosen = (ts, raw_bytes)
+                break
+
+        if chosen is None:
+            # Fallback to the oldest buffered frame if within max_lookback_sec
+            for ts, raw_bytes in candidates:
+                delta = death_game_time_sec - ts
+                if 0.5 <= delta <= max_lookback_sec:
+                    chosen = (ts, raw_bytes)
+                    break
+
+        if chosen is None:
+            return None, None
+
+        captured_ts, jpeg_bytes = chosen
+        try:
+            ts_label = f"t{int(max(0, captured_ts)):04d}_{int(time.time() * 1000) % 100000}"
+            out_path = self._frames_dir / f"predeath_{ts_label}.jpg"
+            out_path.write_bytes(jpeg_bytes)
+            self._prune_old_frames()
+            return out_path, captured_ts
+        except OSError as exc:
+            logger.warning("Failed to persist pre-death buffered frame: %s", exc)
+            return None, None
+
     def reset(self) -> None:
-        pass
+        self._ring_buffer.clear()
+        self._last_buffer_mono = 0.0
 
     def _prune_old_frames(self) -> None:
         files = sorted(
-            list(self._frames_dir.glob("screen_*.jpg")) + list(self._frames_dir.glob("minimap_*.png")),
+            list(self._frames_dir.glob("screen_*.jpg"))
+            + list(self._frames_dir.glob("predeath_*.jpg"))
+            + list(self._frames_dir.glob("minimap_*.png")),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )

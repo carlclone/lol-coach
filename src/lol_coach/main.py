@@ -197,7 +197,12 @@ class LiveCoachRunner:
         )
         self._lcu = LcuClient(cfg.pregame)
         self._trigger = EventTrigger(cfg.trigger)
-        self._capturer = ScreenCapturer(cfg.display, cfg.capture, cfg.agy.frames_dir)
+        self._capturer = ScreenCapturer(
+            cfg.display,
+            cfg.capture,
+            cfg.agy.frames_dir,
+            mindset_cfg=cfg.mindset,
+        )
         self._matchup_stats = MatchupStatsProvider(
             enabled=cfg.pregame.matchup_stats_enabled,
             tier=cfg.pregame.matchup_stats_tier,
@@ -209,10 +214,19 @@ class LiveCoachRunner:
             cfg.agy,
             cwd=cfg.root_dir,
             matchup_stats=self._matchup_stats,
+            learning_goals=cfg.mindset.learning_goals,
         )
-        self._session = AgyCoachSession(cfg.agy, cwd=cfg.root_dir)
+        self._session = AgyCoachSession(
+            cfg.agy,
+            cwd=cfg.root_dir,
+            learning_goals=cfg.mindset.learning_goals,
+        )
         self._vision_session = AgyVisionSession(cfg.agy, cwd=cfg.root_dir)
-        self._archive = MatchArchiveManager(cfg.archive, cfg.agy)
+        self._archive = MatchArchiveManager(
+            cfg.archive,
+            cfg.agy,
+            learning_goals=cfg.mindset.learning_goals,
+        )
         self._hotkey_listener: keyboard.Listener | None = None
         self._last_pick_fp = ""
         self._last_plan_fp = ""
@@ -816,6 +830,9 @@ class LiveCoachRunner:
                 continue
 
             decision_trigger = self._trigger.evaluate(snap, manual_requested=manual_now)
+            if not snap.active_is_dead and not decision_trigger.is_death:
+                self._capturer.maybe_buffer_frame(snap.game_time)
+
             if decision_trigger.should_analyze:
                 game_time_str = format_game_time(snap.game_time)
                 logger.info("[%s] Triggered: %s", game_time_str, decision_trigger.reason)
@@ -860,6 +877,10 @@ class LiveCoachRunner:
                     self._overlay.show_status("正在分析下一步宏观节奏...", duration_sec=6.0)
 
                 # Capture full-screen frame for post-match review & async vision analysis
+                pre_death_path: Path | None = None
+                pre_death_ts: float | None = None
+                if decision_trigger.is_death:
+                    pre_death_path, pre_death_ts = self._capturer.save_pre_death_frame(snap.game_time)
                 screen_path = self._capturer.capture_for_analysis(
                     game_time_sec=snap.game_time,
                     force=decision_trigger.is_manual,
@@ -878,6 +899,7 @@ class LiveCoachRunner:
                         screen_path=screen_path,
                         is_opening=decision_trigger.is_opening,
                         is_manual=decision_trigger.is_manual,
+                        is_death=decision_trigger.is_death,
                     )
                 except AgyAuthError as exc:
                     logger.error("%s", exc)
@@ -916,6 +938,9 @@ class LiveCoachRunner:
                     screen_path=screen_path,
                     is_opening=decision_trigger.is_opening,
                     is_manual=decision_trigger.is_manual,
+                    is_death=decision_trigger.is_death,
+                    pre_death_screen_path=pre_death_path,
+                    pre_death_game_time_sec=pre_death_ts,
                     stale_reason=stale_reason,
                 )
 
@@ -1231,7 +1256,11 @@ def _sample_mock_raw_game_data() -> dict[str, Any]:
 
 
 def _cmd_run(cfg: AppConfig, watch_stdin: bool = False) -> int:
-    overlay = ClickThroughOverlay(cfg.overlay, plan_hotkey=cfg.trigger.plan_hotkey)
+    overlay = ClickThroughOverlay(
+        cfg.overlay,
+        plan_hotkey=cfg.trigger.plan_hotkey,
+        learning_goals=cfg.mindset.learning_goals,
+    )
     runner = LiveCoachRunner(cfg, overlay)
 
     def _handle_sigint(_sig: int, _frame: Any) -> None:

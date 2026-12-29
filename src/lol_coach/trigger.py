@@ -12,6 +12,7 @@ class TriggerDecision:
     reason: str = ""
     is_opening: bool = False
     is_manual: bool = False
+    is_death: bool = False
 
 
 class EventTrigger:
@@ -104,7 +105,11 @@ class EventTrigger:
         # 5. Player died -> perfect window to read next macro plan while respawning
         if just_died and not in_cooldown:
             self._last_trigger_game_time = snap.game_time
-            return TriggerDecision(should_analyze=True, reason="己方阵亡，规划复活后转线与补装方向")
+            return TriggerDecision(
+                should_analyze=True,
+                reason="己方阵亡，规划复活后转线与补装方向",
+                is_death=True,
+            )
 
         # 6. Player completed a major legendary item spike
         if new_items and not in_cooldown:

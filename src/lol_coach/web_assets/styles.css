@@ -1392,6 +1392,209 @@ kbd {
 .toast.ok { border-color: rgba(10, 200, 185, 0.55); color: #ccfbf1; }
 .toast.err { border-color: rgba(244, 63, 94, 0.55); color: #fecdd3; }
 
+/* Mindset & Curtis Review Loop */
+.mindset-strip {
+  margin: 0 12px 10px;
+  padding: 10px 12px;
+  background: linear-gradient(135deg, rgba(13, 43, 48, 0.55) 0%, rgba(15, 27, 48, 0.72) 100%);
+  border: 1px solid rgba(10, 200, 185, 0.28);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.mindset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mindset-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: #99f6e4;
+  letter-spacing: 0.3px;
+}
+
+.mindset-rate {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: #fbbf24;
+}
+
+.mindset-rate.met {
+  color: #34d399;
+}
+
+.mindset-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.mindset-goals-box {
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.mindset-goals-display {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: #e2e8f0;
+}
+
+.mindset-goal-item {
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: rgba(6, 11, 20, 0.55);
+  border-left: 2px solid var(--teal);
+  line-height: 1.35;
+}
+
+.mindset-goals-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.form-input-sm {
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+/* Death Review Tab */
+.review-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.review-card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+}
+
+.review-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.rating-group {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rating-btn {
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.rating-btn.active[data-rating="done"] {
+  border-color: #34d399;
+  background: rgba(16, 185, 129, 0.18);
+  color: #a7f3d0;
+}
+
+.rating-btn.active[data-rating="partial"] {
+  border-color: #fbbf24;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fde68a;
+}
+
+.rating-btn.active[data-rating="missed"] {
+  border-color: #fb7185;
+  background: rgba(244, 63, 94, 0.18);
+  color: #fecdd3;
+}
+
+.death-item-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-left: 3px solid #fb7185;
+  border-radius: var(--radius-md);
+  padding: 13px 15px;
+  margin-bottom: 12px;
+}
+
+.death-shots-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+
+.death-shot-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.death-shot-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #5eead4;
+}
+
+.tag-toggle-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.tag-toggle {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(15, 23, 42, 0.7);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.tag-toggle:hover {
+  border-color: var(--teal);
+  color: var(--text-primary);
+}
+
+.tag-toggle.active {
+  border-color: #fb7185;
+  background: rgba(244, 63, 94, 0.22);
+  color: #ffe4e6;
+  font-weight: 600;
+}
+
+.review-actions-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
 @keyframes toast-in {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }

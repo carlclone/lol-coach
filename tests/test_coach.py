@@ -1021,14 +1021,14 @@ def test_web_ui_server_end_to_end_apis(tmp_path: Path) -> None:
             assert r_list.status_code == 200
             body_list = r_list.json()
             assert body_list["summary"]["total_matches"] == 1
-            assert body_list["summary"]["total_frames"] == 3
+            assert body_list["summary"]["total_frames"] == 5
 
             r_detail = client.get(f"/api/matches/{match_id}")
             assert r_detail.status_code == 200
             detail = r_detail.json()
             assert detail["player"]["champion"] == "Ahri"
             assert detail["result"] == "Win"
-            assert len(detail["analyses"]) == 4
+            assert len(detail["analyses"]) == 5
             shot_url = detail["analyses"][0]["screenshot_url"]
             assert shot_url.startswith(f"/api/matches/{match_id}/frames/")
 
@@ -2112,6 +2112,201 @@ def test_runner_async_vision_coalesces_latest_frame_and_cancels_on_reset(tmp_pat
 
     assert analyzed_files == ["screen_1.jpg", "screen_3.jpg"]
     assert m_show.call_count == 2
+
+
+def test_mindset_config_and_learning_goals_toml_roundtrip(tmp_path: Path) -> None:
+    cfg = load_config()
+    assert cfg.mindset.pre_death_buffer_enabled is True
+    assert cfg.mindset.review_rate_target_pct == 50
+
+    tmp_cfg_path = tmp_path / "settings.toml"
+    tmp_cfg_path.write_text("[mindset]\nlearning_goals = []\npre_death_buffer_enabled = true\n", encoding="utf-8")
+    loaded = load_config(tmp_cfg_path)
+    save_config_updates(
+        loaded,
+        {
+            "learning_goals": ["推线前确认敌方打野位置", "落后时不强行1v2送头"],
+            "pre_death_buffer_enabled": False,
+        },
+    )
+    reloaded = load_config(tmp_cfg_path)
+    assert reloaded.mindset.learning_goals == ["推线前确认敌方打野位置", "落后时不强行1v2送头"]
+    assert reloaded.mindset.pre_death_buffer_enabled is False
+
+
+def test_pre_death_ring_buffer_selects_lookback_frame(tmp_path: Path) -> None:
+    from lol_coach.config import CaptureConfig, DisplayConfig, MindsetConfig
+    from lol_coach.vision import ScreenCapturer
+
+    capturer = ScreenCapturer(
+        DisplayConfig(),
+        CaptureConfig(only_when_lol_foreground=False),
+        tmp_path / "frames",
+        mindset_cfg=MindsetConfig(
+            pre_death_buffer_enabled=True,
+            pre_death_buffer_interval_sec=1.0,
+            pre_death_buffer_size=3,
+        ),
+    )
+    sample_img = Image.new("RGB", (320, 200), (20, 30, 40))
+    with patch.object(capturer, "_capture_fullscreen", return_value=sample_img):
+        assert capturer.maybe_buffer_frame(500.0, force=True) is True
+        assert capturer.maybe_buffer_frame(505.0, force=True) is True
+        assert capturer.maybe_buffer_frame(509.0, force=True) is True
+
+    # Death at 510s -> 509s is too close (<3s), should pick 505s!
+    out_path, captured_ts = capturer.save_pre_death_frame(510.0, min_lookback_sec=3.0)
+    assert out_path is not None and out_path.is_file()
+    assert captured_ts == 505.0
+    assert out_path.name.startswith("predeath_t0505_")
+
+    capturer.reset()
+    none_path, none_ts = capturer.save_pre_death_frame(520.0)
+    assert none_path is None and none_ts is None
+
+
+def test_trigger_sets_is_death_and_curtis_prompts_include_goals_and_behind_anchor(tmp_path: Path) -> None:
+    from lol_coach.agy_bridge import _build_behind_mindset_hint
+
+    trig = EventTrigger(TriggerConfig(min_cooldown_sec=10.0))
+    raw_alive = _sample_mock_raw_game_data()
+    raw_alive["gameData"]["gameTime"] = 600.0
+    snap_alive = parse_all_game_data(raw_alive, TriggerConfig())
+    t_open = trig.evaluate(snap_alive)
+    assert t_open.is_opening is True and t_open.is_death is False
+
+    raw_dead = _sample_mock_raw_game_data()
+    raw_dead["gameData"]["gameTime"] = 630.0
+    for p in raw_dead["allPlayers"]:
+        if p["championName"] == "Ahri":
+            p["isDead"] = True
+            p["scores"]["deaths"] = 4
+        if p["position"] == "JUNGLE" and p["team"] == "ORDER":
+            p["scores"]["kills"] = 4
+            p["scores"]["deaths"] = 1
+            p["scores"]["assists"] = 5
+    snap_dead = parse_all_game_data(raw_dead, TriggerConfig())
+    t_death = trig.evaluate(snap_dead)
+    assert t_death.should_analyze is True
+    assert t_death.is_death is True
+
+    hint = _build_behind_mindset_hint(snap_dead, is_death=True)
+    assert "阵亡防Tilt窗口" in hint
+    assert "逆风不投锚点" in hint
+    assert "努力过度" in hint
+
+    session = AgyCoachSession(
+        AgyConfig(),
+        cwd=tmp_path,
+        learning_goals=["推线前确认敌方打野位置"],
+    )
+    prompt = session._build_prompt(
+        snapshot=snap_dead,
+        trigger_reason=t_death.reason,
+        screen_path=None,
+        is_opening=False,
+        is_manual=False,
+        is_death=True,
+    )
+    assert "本局学习目标" in prompt
+    assert "推线前确认敌方打野位置" in prompt
+    assert "Curtis 玩家心态与决策原则" in prompt
+    assert "逆风不投锚点" in prompt
+
+
+def test_death_review_archive_stats_and_web_api(tmp_path: Path) -> None:
+    import httpx
+    from lol_coach.archive import compute_review_stats, save_match_review
+    from lol_coach.web_ui import CoachWebApp
+
+    cfg = load_config()
+    cfg.config_path = tmp_path / "settings.toml"
+    cfg.config_path.write_text("[mindset]\nlearning_goals = []\n", encoding="utf-8")
+    cfg.archive.matches_dir = tmp_path / "matches"
+    cfg.agy.frames_dir = tmp_path / "frames"
+
+    mgr = MatchArchiveManager(
+        cfg.archive,
+        cfg.agy,
+        learning_goals=["压线前确认敌方打野位置"],
+    )
+    raw = _sample_mock_raw_game_data()
+    snap = parse_all_game_data(raw, cfg.trigger)
+    mgr.start_live_match(snap)
+
+    pre_frame = generate_mock_screen(tmp_path / "predeath_t0732.jpg")
+    death_frame = generate_mock_screen(tmp_path / "screen_t0740.jpg")
+    mgr.record_analysis(
+        snap,
+        trigger_reason="己方阵亡，规划复活后转线与补装方向",
+        decision=CoachDecision(
+            should_notify=True,
+            urgency="medium",
+            direction="复活后吃安全线，别强开",
+            reason="刚阵亡，等打野节奏",
+            next_objective="稳住发育",
+            duration_sec=1.5,
+        ),
+        screen_path=death_frame,
+        is_death=True,
+        pre_death_screen_path=pre_frame,
+        pre_death_game_time_sec=732.0,
+    )
+    match_dir = mgr.finish_match(end_reason="game_end", final_snapshot=snap)
+    assert match_dir is not None
+
+    detail = load_archived_match(cfg.archive.matches_dir, match_dir.name)
+    assert detail is not None
+    assert detail["learning_goals"] == ["压线前确认敌方打野位置"]
+    assert detail["analyses"][0]["is_death"] is True
+    assert detail["analyses"][0]["pre_death_screenshot_exists"] is True
+    assert "predeath_t0732.jpg" in detail["analyses"][0]["pre_death_screenshot_url"]
+
+    # Save review via Web UI API and promote takeaway to next game learning goal
+    app = CoachWebApp(cfg)
+    host, port = app.start(host="127.0.0.1", port=0)
+    try:
+        base = f"http://{host}:{port}"
+        resp = httpx.post(
+            f"{base}/api/matches/{match_dir.name}/review",
+            json={
+                "goal_rating": "partial",
+                "primary_tags": ["没看打野", "努力过度"],
+                "death_notes": [
+                    {
+                        "index": 1,
+                        "game_time": "12:20",
+                        "tags": ["没看打野"],
+                        "note": "推完中线没看盲僧位置被抓",
+                    }
+                ],
+                "next_game_takeaway": "3:15前插河道眼，没看到打野不过河道",
+                "set_as_next_goal": True,
+            },
+            timeout=5.0,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["goals_updated"] is True
+        assert "3:15前插河道眼，没看到打野不过河道" in body["learning_goals"]
+        assert "局后死亡复盘（Curtis 四步法）" in body["match"]["report_md"]
+        assert "没看打野" in body["match"]["report_md"]
+
+        matches_resp = httpx.get(f"{base}/api/matches", timeout=5.0)
+        assert matches_resp.status_code == 200
+        m_data = matches_resp.json()
+        assert m_data["review_stats"]["recent_rate_pct"] == 100
+        assert m_data["review_stats"]["meets_target"] is True
+        assert m_data["review_stats"]["top_death_tags"][0]["tag"] == "努力过度" or m_data["review_stats"]["top_death_tags"][0]["tag"] == "没看打野"
+    finally:
+        app.stop()
+
+    # Verify standalone helper too
+    stats = compute_review_stats(list_archived_matches(cfg.archive.matches_dir), target_pct=50)
+    assert stats["reviewed_total"] == 1
+    assert save_match_review(cfg.archive.matches_dir, "nonexistent", {}) is None
+
 
 
 

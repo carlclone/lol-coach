@@ -37,6 +37,21 @@ _STATUS_LABELS = {
     "interrupted": "中途退出保存",
 }
 
+DEATH_CAUSE_TAGS: tuple[str, ...] = (
+    "没看打野",
+    "努力过度",
+    "技能CD误判",
+    "贪线贪镀层",
+    "团战站位",
+    "情绪上头",
+)
+
+_GOAL_RATING_LABELS = {
+    "done": "已做到",
+    "partial": "部分做到",
+    "missed": "未做到",
+}
+
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -184,6 +199,9 @@ def render_match_markdown(record: dict[str, Any]) -> str:
         lines.append(f"- **对局时长**：{game['duration_text']}")
     if player.get("side"):
         lines.append(f"- **阵营**：{player['side']}")
+    learning_goals = [str(g).strip() for g in (record.get("learning_goals") or []) if str(g).strip()]
+    if learning_goals:
+        lines.append(f"- **本局学习目标**：{'；'.join(learning_goals)}")
     lines.append(f"- **分析模型**：`{record.get('model', '')}`")
     lines.append(
         "- **分析统计**："
@@ -386,6 +404,13 @@ def render_match_markdown(record: dict[str, Any]) -> str:
                     if dec.get("reason"):
                         lines.append(f"- **判断依据**：{dec['reason']}")
 
+            pre_shot_rel = item.get("pre_death_screenshot")
+            if pre_shot_rel:
+                pre_t = item.get("pre_death_game_time") or "阵亡前"
+                lines.append(f"- **死前关键画面 ({pre_t})**：`{pre_shot_rel}`")
+                lines.append("")
+                lines.append(f"![{pre_t} 死前关键画面]({pre_shot_rel})")
+
             shot_rel = item.get("screenshot")
             if shot_rel:
                 lines.append(f"- **画面归档**：`{shot_rel}`")
@@ -393,21 +418,64 @@ def render_match_markdown(record: dict[str, Any]) -> str:
                 lines.append(f"![{g_time} 游戏画面]({shot_rel})")
             lines.append("")
 
+    review = record.get("review")
+    if isinstance(review, dict) and review.get("reviewed"):
+        lines.append("## 局后死亡复盘（Curtis 四步法）")
+        lines.append("")
+        if review.get("reviewed_at"):
+            lines.append(f"- **复盘时间**：{review['reviewed_at']}")
+        rating = str(review.get("goal_rating", "")).strip()
+        if rating:
+            lines.append(f"- **学习目标完成度**：{_GOAL_RATING_LABELS.get(rating, rating)}")
+        primary_tags = [str(t).strip() for t in (review.get("primary_tags") or []) if str(t).strip()]
+        if primary_tags:
+            lines.append(f"- **主要可控失误标签**：{'、'.join(primary_tags)}")
+        takeaway = str(review.get("next_game_takeaway", "")).strip()
+        if takeaway:
+            lines.append(f"- **下局改进动作**：{takeaway}")
+        death_notes = review.get("death_notes") or []
+        if death_notes:
+            lines.append("")
+            lines.append("### 阵亡逐条复盘")
+            lines.append("")
+            for dn in death_notes:
+                if not isinstance(dn, dict):
+                    continue
+                t_str = str(dn.get("game_time") or "--:--")
+                d_tags = [str(t).strip() for t in (dn.get("tags") or []) if str(t).strip()]
+                note = str(dn.get("note") or "").strip()
+                if not d_tags and not note:
+                    continue
+                tag_prefix = f"[{' / '.join(d_tags)}] " if d_tags else ""
+                lines.append(f"- **{t_str}** {tag_prefix}{note}".strip())
+        lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
 class MatchArchiveManager:
     """Persists per-match analysis history to `runtime/matches/<match_id>/{match.json, report.md, frames/}`."""
 
-    def __init__(self, archive_cfg: ArchiveConfig, agy_cfg: AgyConfig) -> None:
+    def __init__(
+        self,
+        archive_cfg: ArchiveConfig,
+        agy_cfg: AgyConfig,
+        *,
+        learning_goals: list[str] | None = None,
+    ) -> None:
         self._cfg = archive_cfg
         self._agy_cfg = agy_cfg
+        self._learning_goals: list[str] = [g.strip() for g in (learning_goals or []) if g.strip()]
         self._lock = threading.Lock()
         self._match_dir: Path | None = None
         self._created_stamp: str = ""
         self._record: dict[str, Any] | None = None
         self._latest_snapshot: GameSnapshot | None = None
         self._has_live_started: bool = False
+
+    def set_learning_goals(self, goals: list[str]) -> None:
+        with self._lock:
+            self._learning_goals = [g.strip() for g in goals if g.strip()]
 
     @property
     def enabled(self) -> bool:
@@ -477,6 +545,8 @@ class MatchArchiveManager:
                 "final_snapshot": None,
                 "pick_recommendations": [],
             },
+            "learning_goals": list(self._learning_goals),
+            "review": {},
             "pregame_plan": None,
             "lineup_profiles": None,
             "opening_lineup": None,
@@ -529,8 +599,20 @@ class MatchArchiveManager:
         )
         manual = sum(1 for a in analyses if a.get("is_manual"))
         errors = sum(1 for a in analyses if a.get("decision", {}).get("raw_error"))
-        frames_count = len({str(a.get("screenshot")) for a in analyses if a.get("screenshot")})
+        frame_set: set[str] = set()
+        for a in analyses:
+            if a.get("screenshot"):
+                frame_set.add(str(a["screenshot"]))
+            if a.get("pre_death_screenshot"):
+                frame_set.add(str(a["pre_death_screenshot"]))
+        frames_count = len(frame_set)
         vision_count = sum(1 for a in analyses if a.get("kind") == "vision")
+        death_analyses_count = sum(
+            1
+            for a in analyses
+            if a.get("kind") != "vision"
+            and (a.get("is_death") or "己方阵亡" in str(a.get("trigger_reason", "")))
+        )
         latencies = [
             float(a.get("decision", {}).get("duration_sec", 0.0))
             for a in analyses
@@ -543,6 +625,7 @@ class MatchArchiveManager:
             "manual_count": manual,
             "error_count": errors,
             "vision_count": vision_count,
+            "death_analyses_count": death_analyses_count,
             "archived_frames_count": frames_count,
             "avg_latency_sec": avg_latency,
         }
@@ -771,6 +854,9 @@ class MatchArchiveManager:
         screen_path: Path | None,
         is_opening: bool = False,
         is_manual: bool = False,
+        is_death: bool = False,
+        pre_death_screen_path: Path | None = None,
+        pre_death_game_time_sec: float | None = None,
         stale_reason: str = "",
     ) -> Path | None:
         if not self._cfg.enabled:
@@ -793,6 +879,12 @@ class MatchArchiveManager:
             analyses = self._record["analyses"]
             idx = len(analyses) + 1
             archived_frame = self._copy_frame_locked(screen_path, idx)
+            archived_pre_death = self._copy_frame_locked(pre_death_screen_path, idx)
+            pre_death_time_str = (
+                format_game_time(pre_death_game_time_sec)
+                if pre_death_game_time_sec is not None
+                else ""
+            )
 
             analyses.append(
                 {
@@ -804,8 +896,11 @@ class MatchArchiveManager:
                     "trigger_reason": trigger_reason,
                     "is_opening": is_opening,
                     "is_manual": is_manual,
+                    "is_death": bool(is_death or "己方阵亡" in trigger_reason),
                     "stale_reason": stale_reason,
                     "screenshot": archived_frame,
+                    "pre_death_screenshot": archived_pre_death,
+                    "pre_death_game_time": pre_death_time_str,
                     "decision": {
                         "should_notify": decision.should_notify,
                         "urgency": decision.urgency,
@@ -1012,6 +1107,23 @@ def _summarize_match_record(match_dir: Path, record: dict[str, Any]) -> dict[str
 
     plan = record.get("pregame_plan")
     draft = record.get("draft") or {}
+    review = record.get("review") if isinstance(record.get("review"), dict) else {}
+    reviewed = bool(review.get("reviewed"))
+    review_tags: list[str] = []
+    if reviewed:
+        seen_tags: set[str] = set()
+        for t in review.get("primary_tags") or []:
+            ts = str(t).strip()
+            if ts and ts not in seen_tags:
+                seen_tags.add(ts)
+                review_tags.append(ts)
+        for dn in review.get("death_notes") or []:
+            if isinstance(dn, dict):
+                for t in dn.get("tags") or []:
+                    ts = str(t).strip()
+                    if ts and ts not in seen_tags:
+                        seen_tags.add(ts)
+                        review_tags.append(ts)
 
     return {
         "match_id": str(record.get("match_id") or match_dir.name),
@@ -1045,11 +1157,17 @@ def _summarize_match_record(match_dir: Path, record: dict[str, Any]) -> dict[str
         "has_report_md": (match_dir / "report.md").is_file(),
         "latest_direction": latest_direction,
         "latest_game_time": latest_game_time,
+        "learning_goals": [str(g).strip() for g in (record.get("learning_goals") or []) if str(g).strip()],
+        "reviewed": reviewed,
+        "goal_rating": str(review.get("goal_rating", "")).strip() if reviewed else "",
+        "review_tags": review_tags,
+        "next_game_takeaway": str(review.get("next_game_takeaway", "")).strip() if reviewed else "",
         "stats": {
             "total_analyses": int(stats.get("total_analyses", len(analyses)) or 0),
             "notified_count": int(stats.get("notified_count", 0) or 0),
             "manual_count": int(stats.get("manual_count", 0) or 0),
             "error_count": int(stats.get("error_count", 0) or 0),
+            "death_analyses_count": int(stats.get("death_analyses_count", 0) or 0),
             "archived_frames_count": int(stats.get("archived_frames_count", 0) or 0),
             "avg_latency_sec": float(stats.get("avg_latency_sec", 0.0) or 0.0),
         },
@@ -1130,10 +1248,138 @@ def load_archived_match(matches_dir: Path, match_id: str) -> dict[str, Any] | No
             if frame_file is not None
             else ""
         )
+        pre_rel = str(item.get("pre_death_screenshot") or "").strip()
+        pre_name = Path(pre_rel).name if pre_rel else ""
+        pre_file = resolve_archived_frame(matches_dir, match_dir.name, pre_name) if pre_name else None
+        item["pre_death_screenshot_filename"] = pre_name if pre_file is not None else ""
+        item["pre_death_screenshot_exists"] = pre_file is not None
+        item["pre_death_screenshot_url"] = (
+            f"/api/matches/{quote(match_dir.name, safe='')}/frames/{quote(pre_name, safe='')}"
+            if pre_file is not None
+            else ""
+        )
+        item["is_death"] = bool(
+            item.get("kind") != "vision"
+            and (item.get("is_death") or "己方阵亡" in str(item.get("trigger_reason", "")))
+        )
         enriched_analyses.append(item)
 
     enriched["analyses"] = enriched_analyses
+    enriched["learning_goals"] = [
+        str(g).strip() for g in (enriched.get("learning_goals") or []) if str(g).strip()
+    ]
+    enriched["review"] = enriched.get("review") if isinstance(enriched.get("review"), dict) else {}
+    enriched["death_cause_tags"] = list(DEATH_CAUSE_TAGS)
     return enriched
+
+
+def save_match_review(
+    matches_dir: Path,
+    match_id: str,
+    review_payload: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Persist Coach Curtis 4-step post-game death review into match.json and re-render report.md."""
+    match_dir = resolve_match_dir(matches_dir, match_id)
+    if match_dir is None:
+        return None
+    json_path = match_dir / "match.json"
+    if not json_path.is_file():
+        return None
+    try:
+        record = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to read match archive for review %s: %s", json_path, exc)
+        return None
+    if not isinstance(record, dict):
+        return None
+
+    rating = str(review_payload.get("goal_rating", "")).strip().lower()
+    if rating not in {"done", "partial", "missed", ""}:
+        rating = ""
+
+    raw_primary = review_payload.get("primary_tags") or []
+    primary_tags: list[str] = []
+    if isinstance(raw_primary, list):
+        for t in raw_primary:
+            ts = str(t).strip()
+            if ts and ts not in primary_tags:
+                primary_tags.append(ts)
+
+    raw_notes = review_payload.get("death_notes") or []
+    death_notes: list[dict[str, Any]] = []
+    if isinstance(raw_notes, list):
+        for entry in raw_notes:
+            if not isinstance(entry, dict):
+                continue
+            tags = [str(t).strip() for t in (entry.get("tags") or []) if str(t).strip()]
+            note = str(entry.get("note") or "").strip()
+            if not tags and not note:
+                continue
+            death_notes.append(
+                {
+                    "index": int(entry.get("index", 0) or 0),
+                    "game_time": str(entry.get("game_time") or "").strip(),
+                    "tags": tags,
+                    "note": note,
+                }
+            )
+
+    takeaway = str(review_payload.get("next_game_takeaway") or "").strip()
+
+    record["review"] = {
+        "reviewed": True,
+        "reviewed_at": _now_iso(),
+        "goal_rating": rating,
+        "primary_tags": primary_tags,
+        "death_notes": death_notes,
+        "next_game_takeaway": takeaway,
+    }
+
+    _atomic_write_text(
+        json_path,
+        json.dumps(record, ensure_ascii=False, indent=2) + "\n",
+    )
+    _atomic_write_text(match_dir / "report.md", render_match_markdown(record))
+    return load_archived_match(matches_dir, match_dir.name)
+
+
+def compute_review_stats(
+    matches: list[dict[str, Any]],
+    *,
+    recent_window: int = 10,
+    target_pct: int = 50,
+) -> dict[str, Any]:
+    """Compute post-game review rate (Curtis >50% benchmark) and top controllable death tags."""
+    eligible = [m for m in matches if m.get("status") in {"completed", "interrupted"}]
+    recent = eligible[: max(1, recent_window)]
+    recent_reviewed = sum(1 for m in recent if m.get("reviewed"))
+    total_reviewed = sum(1 for m in eligible if m.get("reviewed"))
+
+    recent_rate = int(round(recent_reviewed / len(recent) * 100)) if recent else 0
+    overall_rate = int(round(total_reviewed / len(eligible) * 100)) if eligible else 0
+
+    tag_counts: dict[str, int] = {}
+    for m in recent:
+        for t in m.get("review_tags") or []:
+            ts = str(t).strip()
+            if ts:
+                tag_counts[ts] = tag_counts.get(ts, 0) + 1
+    top_tags = [
+        {"tag": k, "count": v}
+        for k, v in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+    ]
+
+    return {
+        "recent_window": len(recent),
+        "recent_reviewed": recent_reviewed,
+        "recent_rate_pct": recent_rate,
+        "eligible_total": len(eligible),
+        "reviewed_total": total_reviewed,
+        "overall_rate_pct": overall_rate,
+        "target_pct": target_pct,
+        "meets_target": recent_rate >= target_pct if recent else False,
+        "top_death_tags": top_tags,
+    }
 
 
 def delete_archived_match(matches_dir: Path, match_id: str) -> bool:

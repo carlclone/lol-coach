@@ -25,12 +25,15 @@ from lol_coach.agy_bridge import (
     PreGamePlan,
 )
 from lol_coach.archive import (
+    DEATH_CAUSE_TAGS,
     MatchArchiveManager,
+    compute_review_stats,
     delete_archived_match,
     list_archived_matches,
     load_archived_match,
     resolve_archived_frame,
     resolve_match_dir,
+    save_match_review,
 )
 from lol_coach.collector import parse_all_game_data
 from lol_coach.config import AppConfig, list_available_agy_models, save_config_updates
@@ -232,7 +235,11 @@ def create_demo_match_archive(cfg: AppConfig) -> str:
     """Create a realistic demo archived match with BP, tactical plan, analyses, and screenshots."""
     from lol_coach.main import _sample_mock_champ_select, _sample_mock_raw_game_data
 
-    mgr = MatchArchiveManager(cfg.archive, cfg.agy)
+    mgr = MatchArchiveManager(
+        cfg.archive,
+        cfg.agy,
+        learning_goals=cfg.mindset.learning_goals or ["压线前确认敌方打野位置", "落后时不强行1v2送头"],
+    )
 
     # 1. BP Recommendation
     draft_pick = _sample_mock_champ_select(finalized=False)
@@ -341,6 +348,41 @@ def create_demo_match_archive(cfg: AppConfig) -> str:
             screen_path=None,
         )
 
+        raw_death = _sample_mock_raw_game_data()
+        raw_death["gameData"]["gameTime"] = 910.0
+        for p in raw_death["allPlayers"]:
+            if p["championName"] == "Ahri":
+                p["isDead"] = True
+                p["respawnTimer"] = 24.0
+                p["scores"]["deaths"] = 2
+        snap_death = parse_all_game_data(raw_death, cfg.trigger)
+        f_pre_death = generate_mock_screen(
+            tmp_path / "predeath_t0902_demo.jpg",
+            width=cfg.display.width,
+            height=cfg.display.height,
+        )
+        f_death = generate_mock_screen(
+            tmp_path / "screen_t0910_demo.jpg",
+            width=cfg.display.width,
+            height=cfg.display.height,
+        )
+        mgr.record_analysis(
+            snap_death,
+            trigger_reason="己方阵亡，规划复活后转线与补装方向",
+            decision=CoachDecision(
+                should_notify=True,
+                urgency="medium",
+                direction="复活后先吃安全中线补发育，别急着强开",
+                reason="刚被敌方打野抓死，我方打野佛耶戈发育领先，稳住即可翻",
+                next_objective="稳住发育",
+                duration_sec=1.8,
+            ),
+            screen_path=f_death,
+            is_death=True,
+            pre_death_screen_path=f_pre_death,
+            pre_death_game_time_sec=902.0,
+        )
+
         raw_late = _sample_mock_raw_game_data()
         raw_late["gameData"]["gameTime"] = 1520.0
         for p in raw_late["allPlayers"]:
@@ -419,6 +461,10 @@ class CoachWebApp:
                 "archive_enabled": self.cfg.archive.enabled,
                 "archive_frames": self.cfg.archive.archive_frames,
                 "matches_dir": str(self.matches_dir),
+                "learning_goals": list(self.cfg.mindset.learning_goals),
+                "pre_death_buffer_enabled": self.cfg.mindset.pre_death_buffer_enabled,
+                "review_rate_target_pct": self.cfg.mindset.review_rate_target_pct,
+                "death_cause_tags": list(DEATH_CAUSE_TAGS),
             },
             "server_time": _now_iso(),
         }
@@ -447,6 +493,8 @@ class CoachWebApp:
                 "only_when_lol_foreground": self.cfg.capture.only_when_lol_foreground,
                 "archive_enabled": self.cfg.archive.enabled,
                 "archive_frames": self.cfg.archive.archive_frames,
+                "learning_goals": list(self.cfg.mindset.learning_goals),
+                "pre_death_buffer_enabled": self.cfg.mindset.pre_death_buffer_enabled,
                 "hotkey": self.cfg.trigger.hotkey.upper(),
                 "plan_hotkey": self.cfg.trigger.plan_hotkey.upper(),
                 "config_path": str(self.cfg.config_path or (self.cfg.root_dir / "config" / "settings.toml")),
@@ -467,6 +515,8 @@ class CoachWebApp:
                 "only_when_lol_foreground",
                 "archive_enabled",
                 "archive_frames",
+                "learning_goals",
+                "pre_death_buffer_enabled",
             )
             if k in payload
         }
@@ -490,6 +540,11 @@ class CoachWebApp:
         wins = sum(1 for m in matches if m["result"].lower() == "win")
         losses = sum(1 for m in matches if m["result"].lower() in {"lose", "loss"})
         in_progress = sum(1 for m in matches if m["status"] in {"pregame", "in_game"})
+        review_stats = compute_review_stats(
+            matches,
+            recent_window=10,
+            target_pct=self.cfg.mindset.review_rate_target_pct,
+        )
         return {
             "matches": matches,
             "summary": {
@@ -500,7 +555,37 @@ class CoachWebApp:
                 "losses": losses,
                 "in_progress": in_progress,
             },
+            "review_stats": review_stats,
+            "learning_goals": list(self.cfg.mindset.learning_goals),
+            "death_cause_tags": list(DEATH_CAUSE_TAGS),
             "matches_dir": str(self.matches_dir),
+        }
+
+    def update_learning_goals(self, goals: list[str] | str) -> dict[str, Any]:
+        save_config_updates(self.cfg, {"learning_goals": goals})
+        return {
+            "ok": True,
+            "learning_goals": list(self.cfg.mindset.learning_goals),
+            "restart_required": bool(self.controller.status().get("running")),
+        }
+
+    def submit_match_review(self, match_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        detail = save_match_review(self.matches_dir, match_id, payload)
+        if detail is None:
+            return None
+        goals_updated = False
+        if payload.get("set_as_next_goal"):
+            takeaway = str(payload.get("next_game_takeaway") or "").strip()
+            if takeaway:
+                existing = [g for g in self.cfg.mindset.learning_goals if g != takeaway]
+                new_goals = [takeaway, *existing][:2]
+                save_config_updates(self.cfg, {"learning_goals": new_goals})
+                goals_updated = True
+        return {
+            "ok": True,
+            "match": detail,
+            "goals_updated": goals_updated,
+            "learning_goals": list(self.cfg.mindset.learning_goals),
         }
 
     def start(self, host: str | None = None, port: int | None = None) -> tuple[str, int]:
@@ -697,6 +782,15 @@ def _make_handler(app: CoachWebApp) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
 
+            if path == "/api/mindset/goals":
+                try:
+                    res = app.update_learning_goals(body.get("learning_goals", []))
+                    self._send_json(res)
+                except Exception as exc:
+                    logger.exception("Failed to update learning goals: %s", exc)
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
             if path == "/api/coach/start":
                 res = app.controller.start()
                 code = HTTPStatus.OK if res.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR
@@ -732,6 +826,21 @@ def _make_handler(app: CoachWebApp) -> type[BaseHTTPRequestHandler]:
             if path == "/api/matches/open-root":
                 ok = _open_in_file_manager(app.matches_dir)
                 self._send_json({"ok": ok, "path": str(app.matches_dir)})
+                return
+
+            if path.startswith("/api/matches/") and path.endswith("/review"):
+                rest = path[len("/api/matches/") : -len("/review")].strip("/")
+                match_id = unquote(rest)
+                try:
+                    res = app.submit_match_review(match_id, body)
+                except Exception as exc:
+                    logger.exception("Failed to save match review for %s: %s", match_id, exc)
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                if res is None:
+                    self._send_json({"ok": False, "error": "找不到该对局记录"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json(res)
                 return
 
             if path.startswith("/api/matches/") and path.endswith("/open-folder"):

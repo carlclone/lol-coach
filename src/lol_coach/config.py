@@ -127,6 +127,15 @@ class UiConfig:
 
 
 @dataclass(slots=True)
+class MindsetConfig:
+    learning_goals: list[str] = field(default_factory=list)
+    pre_death_buffer_enabled: bool = True
+    pre_death_buffer_interval_sec: float = 5.0
+    pre_death_buffer_size: int = 3
+    review_rate_target_pct: int = 50
+
+
+@dataclass(slots=True)
 class AppConfig:
     root_dir: Path
     display: DisplayConfig
@@ -139,6 +148,7 @@ class AppConfig:
     archive: ArchiveConfig
     ui: UiConfig = field(default_factory=UiConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
+    mindset: MindsetConfig = field(default_factory=MindsetConfig)
     config_path: Path | None = None
 
 
@@ -205,6 +215,12 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     logging_raw = dict(raw.get("logging", {}))
     logs_dir = _resolve_path(root_dir, logging_raw.pop("logs_dir", "runtime/logs"))
     logging_cfg = LoggingConfig(logs_dir=logs_dir, **logging_raw)
+    mindset_raw = dict(raw.get("mindset", {}))
+    if "learning_goals" in mindset_raw and isinstance(mindset_raw["learning_goals"], list):
+        mindset_raw["learning_goals"] = [
+            str(g).strip() for g in mindset_raw["learning_goals"] if str(g).strip()
+        ][:3]
+    mindset = MindsetConfig(**mindset_raw)
 
     return AppConfig(
         root_dir=root_dir,
@@ -218,6 +234,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         archive=archive,
         ui=ui,
         logging=logging_cfg,
+        mindset=mindset,
         config_path=cfg_file if cfg_file.exists() else None,
     )
 
@@ -291,6 +308,9 @@ def _format_toml_value(value: Any) -> str:
         return str(value)
     if isinstance(value, float):
         return repr(value)
+    if isinstance(value, list):
+        inner = ", ".join(_format_toml_value(item) for item in value)
+        return f"[{inner}]"
     escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
 
@@ -355,6 +375,7 @@ def save_config_updates(cfg: AppConfig, updates: dict[str, Any]) -> AppConfig:
     agy_updates: dict[str, Any] = {}
     capture_updates: dict[str, Any] = {}
     archive_updates: dict[str, Any] = {}
+    mindset_updates: dict[str, Any] = {}
 
     if "model" in updates:
         model = str(updates["model"]).strip()
@@ -386,6 +407,19 @@ def save_config_updates(cfg: AppConfig, updates: dict[str, Any]) -> AppConfig:
     if "archive_frames" in updates:
         archive_updates["archive_frames"] = bool(updates["archive_frames"])
 
+    if "learning_goals" in updates:
+        raw_goals = updates["learning_goals"]
+        if isinstance(raw_goals, str):
+            goals = [line.strip() for line in raw_goals.splitlines() if line.strip()]
+        elif isinstance(raw_goals, list):
+            goals = [str(g).strip() for g in raw_goals if str(g).strip()]
+        else:
+            goals = []
+        mindset_updates["learning_goals"] = goals[:3]
+
+    if "pre_death_buffer_enabled" in updates:
+        mindset_updates["pre_death_buffer_enabled"] = bool(updates["pre_death_buffer_enabled"])
+
     section_updates: dict[str, dict[str, Any]] = {}
     if agy_updates:
         section_updates["agy"] = agy_updates
@@ -393,6 +427,8 @@ def save_config_updates(cfg: AppConfig, updates: dict[str, Any]) -> AppConfig:
         section_updates["capture"] = capture_updates
     if archive_updates:
         section_updates["archive"] = archive_updates
+    if mindset_updates:
+        section_updates["mindset"] = mindset_updates
 
     target_path = cfg.config_path or (cfg.root_dir / "config" / "settings.toml")
     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -409,5 +445,7 @@ def save_config_updates(cfg: AppConfig, updates: dict[str, Any]) -> AppConfig:
         setattr(cfg.capture, k, v)
     for k, v in archive_updates.items():
         setattr(cfg.archive, k, v)
+    for k, v in mindset_updates.items():
+        setattr(cfg.mindset, k, v)
 
     return cfg

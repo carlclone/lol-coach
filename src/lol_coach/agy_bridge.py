@@ -355,13 +355,18 @@ class AgyPreGameAdvisor:
         cwd: Path,
         *,
         matchup_stats: MatchupStatsProvider | None = None,
+        learning_goals: list[str] | None = None,
     ) -> None:
         self._cfg = cfg
         self._cwd = cwd
         self._matchup_stats = matchup_stats
+        self._learning_goals: list[str] = [g.strip() for g in (learning_goals or []) if g.strip()]
         self._pick_proc = _StreamJsonProcess(cfg, cwd)
         self._pick_turns = 0
         self._pick_lock = threading.Lock()
+
+    def set_learning_goals(self, goals: list[str]) -> None:
+        self._learning_goals = [g.strip() for g in goals if g.strip()]
 
     def warm_pick_session(self) -> None:
         """Pre-start the persistent BP pick session and warm matchup stats index in the background."""
@@ -561,6 +566,12 @@ class AgyPreGameAdvisor:
             if source_label == "选人定阵阶段"
             else ""
         )
+        goals_block = (
+            f"\n【本局学习目标（Curtis 成长锚点）】{'；'.join(self._learning_goals)}\n"
+            "请将这些学习目标自然融入 early_game 与 compact_memory，提醒玩家只聚焦自身可控因素，把本局当成刻意练习。"
+            if self._learning_goals
+            else ""
+        )
         prompt = (
             f"你是王者段位英雄联盟战术教练。现在处于【{source_label}】，"
             f"{urgency_note}"
@@ -573,12 +584,12 @@ class AgyPreGameAdvisor:
             f"3. dodge_advice（<=40字）：{dodge_rule}\n"
             "4. role_identity：明确玩家在这套 10 人阵容里的核心身份定位（如主C/副C/开团先手/边线单带/保排反手）。\n"
             "5. skill_tips：本英雄最核心的技能用法提示（Q/W/E/R/被动核心连招、机制细节，以及针对敌方阵容必须捏住的关键技能）。\n"
-            "6. early_game（0-14分钟）：对线权、兵线处理、巢虫/第一条小龙与打野联动思路（有可靠画像时可指明帮绝活路或针对敌方补位路）。\n"
-            "7. mid_game（14-25分钟）：转线归属（中路/边路）、控视野与二三条小龙/先锋节奏。\n"
+            "6. early_game（0-14分钟）：对线权、兵线处理、敌方打野开野/露头节奏提防、巢虫/第一条小龙联动思路（只强调自身可控决策，不依赖队友发挥）。\n"
+            "7. mid_game（14-25分钟）：转线归属（中路/边路）、控视野与二三条小龙/先锋节奏，落后时如何稳住不“努力过度”。\n"
             "8. late_game（25分钟后）：大龙/远古龙博弈与最终赢游戏条件。\n"
             "9. teamfight_plan：团战站位、进场时机、优先集火或保护对象、最需防备的敌方关键技能。\n"
             "10. compact_memory：压缩成 1~2 句话供局中实时 AI 继承记忆。\n"
-            "所有内容必须紧扣具体英雄互动，极度精炼、不说套话；绝不编造匿名或缺失玩家的数据。\n"
+            f"所有内容必须紧扣具体英雄互动，极度精炼、不说套话；绝不编造匿名或缺失玩家的数据。{goals_block}\n"
             f"【双方阵容JSON】{lineup_json}"
         )
         data, elapsed, err = _run_oneshot_json(
@@ -618,7 +629,13 @@ class AgyPreGameAdvisor:
 class AgyCoachSession:
     """Persistent stream-json session backed by local `agy` CLI (1 process per LoL match)."""
 
-    def __init__(self, cfg: AgyConfig, cwd: Path) -> None:
+    def __init__(
+        self,
+        cfg: AgyConfig,
+        cwd: Path,
+        *,
+        learning_goals: list[str] | None = None,
+    ) -> None:
         self._cfg = cfg
         self._cwd = cwd
         self._proc: subprocess.Popen[str] | None = None
@@ -628,8 +645,13 @@ class AgyCoachSession:
         self._opening_plan = ""
         self._pregame_plan: PreGamePlan | None = None
         self._lineup_profiles: dict[str, list[str]] | None = None
+        self._learning_goals: list[str] = [g.strip() for g in (learning_goals or []) if g.strip()]
         self._last_direction = ""
         self._lock = threading.Lock()
+
+    def set_learning_goals(self, goals: list[str]) -> None:
+        with self._lock:
+            self._learning_goals = [g.strip() for g in goals if g.strip()]
 
     def set_pregame_plan(self, plan: PreGamePlan) -> None:
         """Attach pre-game tactical briefing so the in-game coach inherits it automatically."""
@@ -749,6 +771,7 @@ class AgyCoachSession:
         screen_path: Path | None,
         is_opening: bool = False,
         is_manual: bool = False,
+        is_death: bool = False,
     ) -> CoachDecision:
         with self._lock:
             if self._turns_in_session >= self._cfg.max_turns_per_session:
@@ -762,6 +785,7 @@ class AgyCoachSession:
                 screen_path=screen_path,
                 is_opening=is_opening,
                 is_manual=is_manual,
+                is_death=is_death,
             )
 
             t0 = time.monotonic()
@@ -777,6 +801,7 @@ class AgyCoachSession:
                     screen_path=screen_path,
                     is_opening=is_opening,
                     is_manual=is_manual,
+                    is_death=is_death,
                 )
                 result_payload = self._send_turn(prompt, timeout=self._cfg.timeout_sec)
                 status = str(result_payload.get("status", "ERROR"))
@@ -823,6 +848,7 @@ class AgyCoachSession:
         screen_path: Path | None,
         is_opening: bool,
         is_manual: bool,
+        is_death: bool = False,
     ) -> str:
         compact_json = json.dumps(snapshot.to_compact_dict(), ensure_ascii=False)
         lines: list[str] = []
@@ -840,8 +866,14 @@ class AgyCoachSession:
                 "3. direction <= 28 个中文字符，直接给出清晰可执行动作（例如：推完中线立刻回城补装，提前占小龙河道视野）。\n"
                 "4. reason <= 30 个中文字符，点明核心依据（资源倒计时/装备差/等级差/金币与血蓝/阵亡人数差）。\n"
                 "5. 若局势平稳、大方向与上条一致且非手动询问，设 should_notify=false。\n"
-                "6. 严禁编造战况数据里没有的信息（不要臆测未提供的小地图站位，聚焦数据可见的节奏与资源时间窗）。"
+                "6. 严禁编造战况数据里没有的信息（不要臆测未提供的小地图站位，聚焦数据可见的节奏与资源时间窗）。\n"
+                "7. 【Curtis 玩家心态与决策原则】始终聚焦自身可控因素；强调利用敌方打野露头时机做激进决策、未露头时稳健控线做视野；"
+                "当个人阵亡较多或团队落后时，严禁“努力过度”（强行 1vN 或高风险开团），优先减少失误、吃安全线让发育好的队友（尤其是会玩的打野）带动比赛，不轻言投降。"
             )
+            if self._learning_goals:
+                lines.append(
+                    f"【本局学习目标（刻意练习焦点）】{'；'.join(self._learning_goals)}"
+                )
             if self._pregame_plan is not None and self._pregame_plan.role_identity:
                 p = self._pregame_plan
                 plan_lines = [
@@ -874,9 +906,13 @@ class AgyCoachSession:
                 lines.append(f"【上一条已提示方向】{self._last_direction}")
 
         if is_opening:
-            lines.append("【阶段】开局初始化：结合局前定位与阵容发力期，给出前 3 分钟第一波最关键的对线/河道/3分钟河蟹与首波回城节奏，设为 should_notify=true。")
+            lines.append("【阶段】开局初始化：结合局前定位与阵容发力期，给出前 3 分钟第一波最关键的对线/防敌方打野/3分钟河蟹与首波回城节奏，设为 should_notify=true。")
         elif is_manual:
             lines.append("【阶段】玩家手动热键询问：必须给出接下来 20~45 秒最该立刻执行的宏观行动方向，设为 should_notify=true。")
+
+        mindset_hint = _build_behind_mindset_hint(snapshot, is_death=is_death)
+        if mindset_hint:
+            lines.append(mindset_hint)
 
         lines.append(f"【触发原因】{trigger_reason}")
         lines.append(f"【实时战况JSON】{compact_json}")
@@ -1175,6 +1211,58 @@ class AgyVisionSession:
         )
         lines.append(f"【实时战况JSON】{compact_json}")
         return "\n".join(lines)
+
+
+def _build_behind_mindset_hint(snapshot: GameSnapshot, *, is_death: bool = False) -> str:
+    """Build a concise Coach Curtis mindset/anti-overtrying cue from live match state."""
+    ally_gold = sum(p.item_gold for p in snapshot.allies)
+    enemy_gold = sum(p.item_gold for p in snapshot.enemies)
+    gold_diff = ally_gold - enemy_gold
+
+    me = next(
+        (
+            p
+            for p in snapshot.allies
+            if (snapshot.active_name and p.name == snapshot.active_name)
+            or p.champion == snapshot.active_champion
+        ),
+        None,
+    )
+    my_deaths = me.deaths if me is not None else 0
+    is_behind = my_deaths >= 3 or gold_diff <= -2500
+
+    parts: list[str] = []
+    if is_death or snapshot.active_is_dead:
+        parts.append(
+            "【阵亡防Tilt窗口】玩家刚阵亡，保持冷静玩家心态，聚焦复活后最稳健的可控发育/转线动作，避免急躁上头或努力过度。"
+        )
+
+    if is_behind:
+        ally_jg = next(
+            (
+                p
+                for p in snapshot.allies
+                if p is not me and p.position.strip().lower() in {"jungle", "jg", "打野"}
+            ),
+            None,
+        )
+        jg_solid = (
+            ally_jg is not None
+            and (ally_jg.kills + ally_jg.assists) >= max(2, ally_jg.deaths * 2)
+            and ally_jg.deaths <= 3
+        )
+        if jg_solid and ally_jg is not None:
+            parts.append(
+                f"【逆风不投锚点】当前个人/团队暂落后(成装差{gold_diff})，但己方打野 {ally_jg.champion}({ally_jg.kills}/{ally_jg.deaths}/{ally_jg.assists}) 发育节奏良好；"
+                "建议优先稳住减少失误、吃安全线、围绕打野打反手，严禁努力过度或轻言投降。"
+            )
+        else:
+            parts.append(
+                f"【逆风止损原则】当前个人阵亡{my_deaths}次/团队成装差{gold_diff}，严禁努力过度(强行1vN或冒险先手)，"
+                "优先减少失误、吃安全兵线补发育，让队友能带动比赛。"
+            )
+
+    return "\n".join(parts)
 
 
 def _parse_win_probability(raw: Any) -> int | None:

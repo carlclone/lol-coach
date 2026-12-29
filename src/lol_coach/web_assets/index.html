@@ -91,6 +91,31 @@
           </div>
         </div>
 
+        <div class="mindset-strip" id="mindset-strip">
+          <div class="mindset-row">
+            <span class="mindset-label">近10场复盘率</span>
+            <span class="mindset-rate" id="mindset-review-rate">0% (0/0)</span>
+          </div>
+          <div class="mindset-tags" id="mindset-top-tags">
+            <span class="muted" style="font-size:11px">暂无高频死亡标签</span>
+          </div>
+          <div class="mindset-goals-box">
+            <div class="mindset-row" style="margin-bottom:5px">
+              <span class="mindset-label">本局学习目标 (1~2条)</span>
+              <button class="btn btn-xs btn-ghost" id="btn-goals-edit-toggle" type="button">编辑</button>
+            </div>
+            <div class="mindset-goals-display" id="mindset-goals-display"></div>
+            <div class="mindset-goals-editor hidden" id="mindset-goals-editor">
+              <input id="goal-input-1" class="form-input form-input-sm" type="text" placeholder="目标1：如 推线前确认敌方打野位置" maxlength="48" />
+              <input id="goal-input-2" class="form-input form-input-sm" type="text" placeholder="目标2（可选）：如 落后时不强行1v2送头" maxlength="48" />
+              <div style="display:flex;gap:6px;justify-content:flex-end;margin-top:6px">
+                <button class="btn btn-xs btn-ghost" id="btn-goals-cancel" type="button">取消</button>
+                <button class="btn btn-xs btn-gold" id="btn-goals-save" type="button">保存目标</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div class="sidebar-tools">
           <div class="search-wrap">
             <span class="search-icon">⌕</span>
@@ -104,6 +129,7 @@
           </div>
           <div class="filter-pills" id="match-filters">
             <button class="chip active" data-filter="all" type="button">全部</button>
+            <button class="chip" data-filter="unreviewed" type="button">待复盘</button>
             <button class="chip" data-filter="live" type="button">进行中</button>
             <button class="chip" data-filter="win" type="button">胜利</button>
             <button class="chip" data-filter="lose" type="button">失败</button>
@@ -228,6 +254,10 @@
           <label class="check-row">
             <input id="cfg-archive-frames" type="checkbox" />
             <span>保存每次分析的游戏截图到对局 `frames/` 目录</span>
+          </label>
+          <label class="check-row">
+            <input id="cfg-pre-death-buffer" type="checkbox" />
+            <span>开启死前 5~10 秒内存环形截图缓冲（阵亡时自动保存死前画面用于复盘）</span>
           </label>
         </div>
 
