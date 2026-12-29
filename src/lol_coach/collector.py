@@ -1,10 +1,115 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
+import logging
+from pathlib import Path
+import re
+import threading
+import time
 from typing import Any
 import httpx
 
 from lol_coach.config import LiveApiConfig, TriggerConfig
+
+logger = logging.getLogger(__name__)
+
+_DDRAGON_VERSIONS_URL = "https://ddragon.leagueoflegends.com/api/versions.json"
+_DDRAGON_ITEMS_URL_TMPL = "https://ddragon.leagueoflegends.com/cdn/{version}/data/zh_CN/item.json"
+
+
+class ItemPriceCatalog:
+    """Resolves real total item gold and completed-item status via Data Dragon item.json."""
+
+    def __init__(self, cache_dir: Path | None = None, proxy: str = "") -> None:
+        self._cache_dir = cache_dir
+        self._proxy = proxy.strip()
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._failed_at = 0.0
+        # item_id -> (total_gold, is_major_completed)
+        self._items: dict[int, tuple[int, bool]] = {}
+
+    def _cache_path(self) -> Path | None:
+        if self._cache_dir is None:
+            return None
+        return self._cache_dir / "ddragon_items_zh_cn.json"
+
+    def _index_payload(self, items_data: dict[str, Any]) -> None:
+        parsed: dict[int, tuple[int, bool]] = {}
+        for raw_id, info in items_data.items():
+            if not isinstance(info, dict):
+                continue
+            try:
+                item_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            gold_info = info.get("gold")
+            if not isinstance(gold_info, dict):
+                continue
+            total_gold = int(gold_info.get("total", 0) or 0)
+            tags = {str(t) for t in (info.get("tags") or [])}
+            is_consumable_or_trinket = bool(tags & {"Consumable", "Trinket", "Vision"})
+            is_major = total_gold >= 2200 and not is_consumable_or_trinket
+            parsed[item_id] = (total_gold, is_major)
+        if parsed:
+            self._items = parsed
+            self._loaded = True
+
+    def warm(self) -> None:
+        with self._lock:
+            if self._loaded:
+                return
+            if self._failed_at and (time.monotonic() - self._failed_at) < 120.0:
+                return
+
+        cache_path = self._cache_path()
+        if cache_path is not None and cache_path.exists():
+            try:
+                raw = json.loads(cache_path.read_text(encoding="utf-8"))
+                data = raw.get("data") if isinstance(raw, dict) else None
+                if isinstance(data, dict) and data:
+                    with self._lock:
+                        self._index_payload(data)
+                    return
+            except Exception as exc:
+                logger.debug("Failed reading ddragon item cache: %s", exc)
+
+        try:
+            client_kwargs: dict[str, Any] = {"timeout": 6.0, "follow_redirects": True}
+            if self._proxy:
+                client_kwargs["proxy"] = self._proxy
+            with httpx.Client(**client_kwargs) as client:
+                ver_resp = client.get(_DDRAGON_VERSIONS_URL)
+                ver_resp.raise_for_status()
+                versions = ver_resp.json()
+                if not isinstance(versions, list) or not versions:
+                    raise ValueError("Empty DDragon versions")
+                latest = str(versions[0])
+                items_resp = client.get(_DDRAGON_ITEMS_URL_TMPL.format(version=latest))
+                items_resp.raise_for_status()
+                items_json = items_resp.json()
+                data = items_json.get("data") if isinstance(items_json, dict) else None
+                if not isinstance(data, dict) or not data:
+                    raise ValueError("Empty DDragon item data")
+                with self._lock:
+                    self._index_payload(data)
+                if cache_path is not None:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    cache_path.write_text(
+                        json.dumps({"version": latest, "data": data}, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                logger.info("Loaded DDragon item catalog v%s (%d items).", latest, len(self._items))
+        except Exception as exc:
+            with self._lock:
+                self._failed_at = time.monotonic()
+            logger.debug("DDragon item catalog fetch skipped: %s", exc)
+
+    def lookup(self, item_id: int | None) -> tuple[int, bool] | None:
+        if item_id is None:
+            return None
+        return self._items.get(item_id)
 
 
 def format_game_time(seconds: float) -> str:
@@ -66,6 +171,7 @@ class GameSnapshot:
     objectives: ObjectiveStatus
     events: list[dict[str, Any]] = field(default_factory=list)
     game_ended: bool = False
+    active_resource_pct: int | None = None
 
     def to_compact_dict(self, recent_window_sec: float = 75.0) -> dict[str, Any]:
         """Compact, high-signal game state dictionary designed for low-token LLM prompts."""
@@ -111,18 +217,24 @@ class GameSnapshot:
         if obj.next_baron_in is not None:
             timers["大龙"] = "已刷新" if obj.next_baron_in <= 0 else f"{obj.next_baron_in}s后"
 
+        me_block: dict[str, Any] = {
+            "champion": self.active_champion,
+            "pos": self.active_position or "?",
+            "lv": self.active_level,
+            "gold": self.active_gold,
+            "hp_pct": self.active_hp_pct,
+            "dead": self.active_is_dead,
+            "respawn_s": int(self.active_respawn),
+        }
+        if self.active_resource_pct is not None:
+            me_block["mp_pct"] = self.active_resource_pct
+        if self.active_major_items:
+            me_block["items"] = list(self.active_major_items)
+
         return {
             "time": format_game_time(self.game_time),
             "side": "蓝方(左下)" if self.active_team == "ORDER" else "红方(右上)",
-            "me": {
-                "champion": self.active_champion,
-                "pos": self.active_position or "?",
-                "lv": self.active_level,
-                "gold": self.active_gold,
-                "hp_pct": self.active_hp_pct,
-                "dead": self.active_is_dead,
-                "respawn_s": int(self.active_respawn),
-            },
+            "me": me_block,
             "score": f"己方 {ally_kills} : {enemy_kills} 敌方",
             "item_gold_diff": ally_item_gold - enemy_item_gold,
             "objectives": {
@@ -172,7 +284,11 @@ def _format_event(ev: dict[str, Any]) -> str:
     return f"{t} {name}"
 
 
-def parse_all_game_data(raw: dict[str, Any], trigger_cfg: TriggerConfig) -> GameSnapshot:
+def parse_all_game_data(
+    raw: dict[str, Any],
+    trigger_cfg: TriggerConfig,
+    item_catalog: ItemPriceCatalog | None = None,
+) -> GameSnapshot:
     """Parse raw JSON from Riot Live Client Data API into a GameSnapshot."""
     game_data = raw.get("gameData", {})
     game_time = float(game_data.get("gameTime", 0.0))
@@ -198,12 +314,27 @@ def parse_all_game_data(raw: dict[str, Any], trigger_cfg: TriggerConfig) -> Game
         major_items: list[str] = []
         item_gold = 0
         for item in items_raw:
-            price = int(item.get("price", 0))
-            count = int(item.get("count", 1))
-            item_gold += price * max(1, count)
-            # Completed legendary/mythic/tier-2 boots usually >= 1100g; core items >= 2200g
-            if price >= 2200:
-                major_items.append(str(item.get("displayName", "")))
+            raw_item_id = item.get("itemID")
+            item_id: int | None = None
+            if raw_item_id is not None:
+                try:
+                    item_id = int(raw_item_id)
+                except (TypeError, ValueError):
+                    item_id = None
+
+            count = max(1, int(item.get("count", 1) or 1))
+            catalog_hit = item_catalog.lookup(item_id) if item_catalog is not None else None
+            if catalog_hit is not None:
+                total_gold, is_major = catalog_hit
+                item_gold += total_gold * count
+                if is_major:
+                    major_items.append(str(item.get("displayName", "")))
+            else:
+                # Fallback when offline or mock items omit itemID
+                price = int(item.get("price", 0) or 0)
+                item_gold += price * count
+                if price >= 2200:
+                    major_items.append(str(item.get("displayName", "")))
 
         spells_raw = p.get("summonerSpells", {})
         spells = [
@@ -268,6 +399,13 @@ def parse_all_game_data(raw: dict[str, Any], trigger_cfg: TriggerConfig) -> Game
     max_hp = float(champ_stats.get("maxHealth", 1.0)) or 1.0
     hp_pct = max(0, min(100, int(round(cur_hp / max_hp * 100))))
 
+    resource_type = str(champ_stats.get("resourceType", "")).upper()
+    max_res = float(champ_stats.get("resourceMax", 0.0) or 0.0)
+    cur_res = float(champ_stats.get("resourceValue", 0.0) or 0.0)
+    resource_pct: int | None = None
+    if max_res > 0 and resource_type not in {"NONE", "SHIELD", "BLOODWELL"}:
+        resource_pct = max(0, min(100, int(round(cur_res / max_res * 100))))
+
     return GameSnapshot(
         game_time=game_time,
         game_mode=game_mode,
@@ -287,6 +425,7 @@ def parse_all_game_data(raw: dict[str, Any], trigger_cfg: TriggerConfig) -> Game
         objectives=objectives,
         events=events,
         game_ended=game_ended,
+        active_resource_pct=resource_pct,
     )
 
 
@@ -333,15 +472,22 @@ def _compute_objectives(
         elif name == "HordeKill":
             grubs_killed_count += 1
         elif name == "TurretKilled":
-            turret_name = str(ev.get("TurretKilled", ""))
-            # Turret_T1_* belongs to ORDER (blue); Turret_T2_* belongs to CHAOS (red)
-            if "T1" in turret_name:
+            turret_name = str(ev.get("TurretKilled", "")).upper()
+            # Support Riot turret naming variants:
+            # - ORDER (blue): Turret_T1_*, Turret_T100_*, Turret_Order_*
+            # - CHAOS (red):  Turret_T2_*, Turret_T200_*, Turret_Chaos_*
+            if re.search(r"(?:^|_)T1(?:00)?(?:_|$)|ORDER", turret_name):
                 if active_team == "CHAOS":
                     ally_turrets += 1
                 else:
                     enemy_turrets += 1
-            elif "T2" in turret_name:
+            elif re.search(r"(?:^|_)T2(?:00)?(?:_|$)|CHAOS", turret_name):
                 if active_team == "ORDER":
+                    ally_turrets += 1
+                else:
+                    enemy_turrets += 1
+            elif killer_team is not None:
+                if killer_team == active_team:
                     ally_turrets += 1
                 else:
                     enemy_turrets += 1
@@ -386,9 +532,22 @@ def _compute_objectives(
 class LiveClientCollector:
     """Polls Riot's official local Live Client Data API (read-only HTTPS on 127.0.0.1:2999)."""
 
-    def __init__(self, live_cfg: LiveApiConfig, trigger_cfg: TriggerConfig) -> None:
+    def __init__(
+        self,
+        live_cfg: LiveApiConfig,
+        trigger_cfg: TriggerConfig,
+        *,
+        cache_dir: Path | None = None,
+        proxy: str = "",
+    ) -> None:
         self._live_cfg = live_cfg
         self._trigger_cfg = trigger_cfg
+        self._item_catalog = ItemPriceCatalog(cache_dir=cache_dir, proxy=proxy)
+        threading.Thread(
+            target=self._item_catalog.warm,
+            daemon=True,
+            name="ddragon-items-warm",
+        ).start()
         # Riot uses a self-signed certificate on localhost:2999; bypass system proxy for localhost
         self._client = httpx.Client(
             verify=False,
@@ -401,7 +560,11 @@ class LiveClientCollector:
             resp = self._client.get(self._live_cfg.url)
             if resp.status_code != 200:
                 return None
-            return parse_all_game_data(resp.json(), self._trigger_cfg)
+            return parse_all_game_data(
+                resp.json(),
+                self._trigger_cfg,
+                item_catalog=self._item_catalog,
+            )
         except (httpx.HTTPError, ValueError):
             return None
 

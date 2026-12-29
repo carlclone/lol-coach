@@ -780,17 +780,23 @@ class MatchArchiveManager:
         *,
         end_reason: str = "completed",
         final_snapshot: GameSnapshot | None = None,
+        fallback_result: str = "",
     ) -> Path | None:
         if not self._cfg.enabled:
             return None
         with self._lock:
-            return self._finish_locked(end_reason=end_reason, final_snapshot=final_snapshot)
+            return self._finish_locked(
+                end_reason=end_reason,
+                final_snapshot=final_snapshot,
+                fallback_result=fallback_result,
+            )
 
     def _finish_locked(
         self,
         *,
         end_reason: str,
         final_snapshot: GameSnapshot | None,
+        fallback_result: str = "",
     ) -> Path | None:
         if self._record is None:
             return None
@@ -802,6 +808,8 @@ class MatchArchiveManager:
             res = _extract_game_result(snap)
             if res:
                 self._record["result"] = res
+        if not self._record.get("result") and fallback_result:
+            self._record["result"] = fallback_result
 
         if not self._has_live_started:
             self._record["status"] = "ended_in_champ_select"

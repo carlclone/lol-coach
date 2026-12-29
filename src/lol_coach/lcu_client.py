@@ -1173,5 +1173,55 @@ class LcuClient:
             "enemies": _format_side(enemies_raw),
         }
 
+    def fetch_latest_match_result(self, expected_champion: str = "") -> str:
+        """Best-effort lookup of Win/Lose from LCU end-of-game stats or latest match history."""
+        if not self._cfg.enabled:
+            return ""
+        try:
+            eog = self._get_json("/lol-end-of-game/v1/eog-stats-block")
+            if isinstance(eog, dict):
+                local = eog.get("localPlayer")
+                if isinstance(local, dict):
+                    stats = local.get("stats") or {}
+                    if isinstance(stats, dict):
+                        win_val = stats.get("WIN")
+                        if win_val is not None:
+                            return "Win" if int(win_val) > 0 else "Lose"
+                        lose_val = stats.get("LOSE")
+                        if lose_val is not None:
+                            return "Lose" if int(lose_val) > 0 else "Win"
+                    if "win" in local:
+                        return "Win" if bool(local.get("win")) else "Lose"
+
+            if not self._local_puuid:
+                self._load_static_caches()
+            if not _is_valid_puuid(self._local_puuid):
+                return ""
+            history = self._get_json(
+                f"/lol-match-history/v1/products/lol/{self._local_puuid}/matches?begIndex=0&endIndex=0"
+            )
+            games_container = history.get("games") if isinstance(history, dict) else None
+            games = games_container.get("games") if isinstance(games_container, dict) else None
+            if not isinstance(games, list) or not games:
+                return ""
+            latest = games[0]
+            if not isinstance(latest, dict):
+                return ""
+            participants = latest.get("participants") or []
+            if not participants or not isinstance(participants[0], dict):
+                return ""
+            p0 = participants[0]
+            if expected_champion and self._champ_map:
+                cid = int(p0.get("championId", 0) or 0)
+                cname = self._champ_map.get(cid, "")
+                if cname and cname != expected_champion:
+                    return ""
+            stats = p0.get("stats") or {}
+            if isinstance(stats, dict) and "win" in stats:
+                return "Win" if bool(stats.get("win")) else "Lose"
+        except Exception as exc:
+            logger.debug("LCU latest match result lookup skipped: %s", exc)
+        return ""
+
     def close(self) -> None:
         self._disconnect()

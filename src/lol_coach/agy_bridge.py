@@ -93,6 +93,17 @@ def _resolve_agy_exe(cfg: AgyConfig) -> str:
     return exe
 
 
+def _is_retryable_pipe_error(err: str) -> bool:
+    low = err.lower()
+    return (
+        "broken pipe" in low
+        or "写入 agy stdin 失败" in err
+        or "意外退出" in err
+        or "stdout 关闭" in err
+        or "进程未启动或已退出" in err
+    )
+
+
 def _run_oneshot_json(
     cfg: AgyConfig,
     cwd: Path,
@@ -434,9 +445,24 @@ class AgyPreGameAdvisor:
 
             t0 = time.monotonic()
             result_payload = self._pick_proc.send_turn(prompt, timeout=self._cfg.pregame_timeout_sec)
+            status = str(result_payload.get("status", "ERROR"))
+            if status != "SUCCESS" and _is_retryable_pipe_error(str(result_payload.get("error", ""))):
+                logger.warning("BP agy pipe dropped; restarting session and retrying once.")
+                self._pick_proc.close()
+                self._pick_turns = 0
+                self._pick_proc.start(
+                    model=model,
+                    schema_path=self._cfg.champ_pick_schema_path,
+                )
+                prompt = self._build_pick_prompt(
+                    draft,
+                    is_first_turn=True,
+                    matchup_stats=matchup_stats,
+                )
+                result_payload = self._pick_proc.send_turn(prompt, timeout=self._cfg.pregame_timeout_sec)
+                status = str(result_payload.get("status", "ERROR"))
             elapsed = time.monotonic() - t0
 
-            status = str(result_payload.get("status", "ERROR"))
             if status != "SUCCESS":
                 err = str(result_payload.get("error") or "\n".join(self._pick_proc.stderr_tail[-5:]))
                 self._pick_proc.close()
@@ -704,10 +730,23 @@ class AgyCoachSession:
 
             t0 = time.monotonic()
             result_payload = self._send_turn(prompt, timeout=self._cfg.timeout_sec)
+            status = str(result_payload.get("status", "ERROR"))
+            if status != "SUCCESS" and _is_retryable_pipe_error(str(result_payload.get("error", ""))):
+                logger.warning("In-game agy pipe dropped; restarting session and retrying once.")
+                self.close()
+                self.start()
+                prompt = self._build_prompt(
+                    snapshot=snapshot,
+                    trigger_reason=trigger_reason,
+                    screen_path=screen_path,
+                    is_opening=is_opening,
+                    is_manual=is_manual,
+                )
+                result_payload = self._send_turn(prompt, timeout=self._cfg.timeout_sec)
+                status = str(result_payload.get("status", "ERROR"))
             elapsed = time.monotonic() - t0
             self._turns_in_session += 1
 
-            status = str(result_payload.get("status", "ERROR"))
             if status != "SUCCESS":
                 err = str(result_payload.get("error") or "\n".join(self._stderr_tail[-5:]))
                 if "auth" in err.lower() or "sign in" in err.lower():

@@ -161,7 +161,12 @@ class LiveCoachRunner:
         self._overlay = overlay
         self._stop_event = threading.Event()
         self._manual_event = threading.Event()
-        self._collector = LiveClientCollector(cfg.live_api, cfg.trigger)
+        self._collector = LiveClientCollector(
+            cfg.live_api,
+            cfg.trigger,
+            cache_dir=cfg.root_dir / "runtime",
+            proxy=cfg.agy.https_proxy or cfg.agy.http_proxy,
+        )
         self._lcu = LcuClient(cfg.pregame)
         self._trigger = EventTrigger(cfg.trigger)
         self._capturer = ScreenCapturer(cfg.display, cfg.capture, cfg.agy.frames_dir)
@@ -193,6 +198,7 @@ class LiveCoachRunner:
         self._pick_in_flight = False
         self._pending_pick: tuple[ChampSelectSnapshot, bool] | None = None
         self._in_game_lineup_profiles: dict[str, list[str]] | None = None
+        self._last_live_champion: str = ""
 
     def start_background(self) -> threading.Thread:
         self._start_hotkey_listener()
@@ -419,7 +425,11 @@ class LiveCoachRunner:
                     or pos_changed
                     or turn_started
                     or (draft.my_pick_in_progress and elapsed >= 4.0)
-                    or (not draft.my_pick_in_progress and (picks_progressed or bans_ready) and elapsed >= 5.0)
+                    or (
+                        not draft.my_pick_in_progress
+                        and (picks_progressed or (bans_ready and locked_count > 0))
+                        and elapsed >= 8.0
+                    )
                 )
             )
             if should_recommend:
@@ -489,12 +499,21 @@ class LiveCoachRunner:
                     missed_polls += 1
                     if missed_polls >= 5:
                         logger.info("Match ended or client closed. Resetting session.")
+                        fallback_result = ""
+                        if self._cfg.pregame.enabled:
+                            fallback_result = self._lcu.fetch_latest_match_result(
+                                expected_champion=self._last_live_champion,
+                            )
                         in_game = False
                         missed_polls = 0
                         self._last_pick_fp = ""
                         self._last_plan_fp = ""
+                        self._last_live_champion = ""
                         self._in_game_lineup_profiles = None
-                        self._archive.finish_match(end_reason="client_disconnected")
+                        self._archive.finish_match(
+                            end_reason="client_disconnected",
+                            fallback_result=fallback_result,
+                        )
                         self._trigger.reset()
                         self._capturer.reset()
                         self._session.reset_match(keep_pregame_plan=False)
@@ -514,7 +533,16 @@ class LiveCoachRunner:
 
             missed_polls = 0
             if not in_game:
+                # Guard against transient incomplete Live API snapshots during loading screen
+                if (
+                    (not snap.active_champion or snap.active_champion == "Unknown")
+                    and snap.game_time < 5.0
+                ):
+                    self._stop_event.wait(self._cfg.trigger.poll_interval_sec)
+                    continue
+
                 in_game = True
+                self._last_live_champion = snap.active_champion
                 self._reset_pregame_tracking()
                 self._pregame_advisor.reset_pick_session()
                 self._trigger.reset()

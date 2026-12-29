@@ -23,7 +23,7 @@ from lol_coach.archive import (
     load_archived_match,
     resolve_archived_frame,
 )
-from lol_coach.collector import parse_all_game_data
+from lol_coach.collector import ItemPriceCatalog, parse_all_game_data
 from lol_coach.config import (
     AgyConfig,
     ArchiveConfig,
@@ -1218,7 +1218,7 @@ def test_live_coach_runner_proactive_pregame_triggers_and_coalescing(tmp_path: P
         assert dispatched == [("middle", False), ("utility", False)]
 
         # 3. Pre-pick enemy lock after debounce -> triggers proactively before my_turn
-        runner._last_pick_ts = time.monotonic() - 6.0
+        runner._last_pick_ts = time.monotonic() - 9.0
         m_fetch.return_value = _make_draft(
             phase="BAN_PICK",
             my_pos="utility",
@@ -1601,6 +1601,100 @@ def test_check_decision_staleness_guards_latency_death_and_objective() -> None:
     )
     snap_drake = parse_all_game_data(raw_drake, cfg)
     assert "小龙" in _check_decision_staleness(snap_before, snap_drake, fast_dec, "小龙还有约75秒刷新")
+
+
+def test_item_catalog_real_total_gold_turret_variants_and_mana_pct() -> None:
+    cfg = TriggerConfig()
+    catalog = ItemPriceCatalog()
+    catalog._index_payload(
+        {
+            "6657": {"gold": {"total": 2600}, "tags": ["Health", "Mana", "SpellDamage"]},
+            "3157": {"gold": {"total": 3250}, "tags": ["Armor", "SpellDamage"]},
+            "2003": {"gold": {"total": 50}, "tags": ["Consumable"]},
+        }
+    )
+
+    raw = _sample_mock_raw_game_data()
+    raw["activePlayer"]["championStats"]["resourceType"] = "MANA"
+    raw["activePlayer"]["championStats"]["resourceValue"] = 320.0
+    raw["activePlayer"]["championStats"]["resourceMax"] = 800.0
+    for p in raw["allPlayers"]:
+        if p["championName"] == "Ahri":
+            # Live API reports combine cost (e.g. 600g), NOT total gold (2600g)!
+            p["items"] = [
+                {"itemID": 6657, "displayName": "时光之杖", "price": 600, "count": 1},
+                {"itemID": 2003, "displayName": "生命药水", "price": 50, "count": 1},
+            ]
+
+    # Add Order/Chaos and killer-fallback turret kills
+    ally_name = raw["allPlayers"][0]["riotId"]
+    raw["events"]["Events"].extend(
+        [
+            {"EventID": 101, "EventName": "TurretKilled", "EventTime": 700.0, "TurretKilled": "Turret_Chaos_C_05_A", "KillerName": "Minion_T100"},
+            {"EventID": 102, "EventName": "TurretKilled", "EventTime": 710.0, "TurretKilled": "Turret_Order_C_05_A", "KillerName": "Minion_T200"},
+            {"EventID": 103, "EventName": "TurretKilled", "EventTime": 720.0, "TurretKilled": "UnknownTowerFormat", "KillerName": ally_name},
+        ]
+    )
+
+    snap = parse_all_game_data(raw, cfg, item_catalog=catalog)
+    assert snap.active_major_items == ["时光之杖"]
+    assert snap.active_resource_pct == 40
+    me = next(p for p in snap.allies if p.champion == "Ahri")
+    assert me.item_gold == 2650
+    assert snap.objectives.ally_turrets_taken >= 2
+    assert snap.objectives.enemy_turrets_taken >= 1
+
+    compact = snap.to_compact_dict()
+    assert compact["me"]["mp_pct"] == 40
+    assert compact["me"]["items"] == ["时光之杖"]
+
+
+def test_agy_coach_session_retries_once_on_broken_pipe(tmp_path: Path) -> None:
+    schema_file = tmp_path / "schema.json"
+    schema_file.write_text(json.dumps({"type": "object"}), encoding="utf-8")
+    cfg = AgyConfig(model="gemini-4-hydrogen-low", frames_dir=tmp_path / "frames", schema_path=schema_file)
+    session = AgyCoachSession(cfg, cwd=tmp_path)
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+
+    broken = {"status": "ERROR", "error": "写入 agy stdin 失败: [Errno 32] Broken pipe"}
+    ok = {
+        "status": "SUCCESS",
+        "structured_output": {
+            "should_notify": True,
+            "urgency": "medium",
+            "direction": "推完中线占小龙视野",
+            "reason": "重连后恢复正常",
+            "next_objective": "小龙 0:40",
+        },
+    }
+    with (
+        patch.object(session, "start") as m_start,
+        patch.object(session, "close") as m_close,
+        patch.object(session, "_send_turn", side_effect=[broken, ok]) as m_send,
+    ):
+        dec = session.analyze(snap, "重大事件: DragonKill", None)
+
+    assert not dec.raw_error
+    assert dec.should_notify is True
+    assert dec.direction == "推完中线占小龙视野"
+    assert m_send.call_count == 2
+    assert m_close.call_count == 1
+    assert m_start.call_count == 2
+
+
+def test_archive_finish_match_uses_fallback_result_when_disconnected(tmp_path: Path) -> None:
+    mgr = MatchArchiveManager(
+        ArchiveConfig(enabled=True, matches_dir=tmp_path / "matches", archive_frames=False),
+        AgyConfig(model="gemini-4-hydrogen-low"),
+    )
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+    mgr.start_live_match(snap)
+    out_dir = mgr.finish_match(end_reason="client_disconnected", fallback_result="Lose")
+    assert out_dir is not None
+    record = load_archived_match(tmp_path / "matches", out_dir.name)
+    assert record is not None
+    assert record["result"] == "Lose"
+
 
 
 
