@@ -712,7 +712,23 @@ class AgyCoachSession:
                 self._pregame_plan = None
                 self._lineup_profiles = None
             self._last_direction = ""
+            # Keep an already pre-warmed idle (0-turn) session alive when entering a match
+            if (
+                keep_pregame_plan
+                and self._proc is not None
+                and self._proc.poll() is None
+                and self._turns_in_session == 0
+            ):
+                return
             self.close()
+
+    def mark_notified(self, direction: str) -> None:
+        """Record the last direction actually displayed to the player (not suppressed as stale)."""
+        clean = direction.strip()
+        if not clean:
+            return
+        with self._lock:
+            self._last_direction = clean
 
     def analyze(
         self,
@@ -784,8 +800,6 @@ class AgyCoachSession:
 
             if is_opening and decision.direction and not self._opening_plan:
                 self._opening_plan = f"{decision.direction}（{decision.reason}）"
-            if decision.should_notify and decision.direction:
-                self._last_direction = decision.direction
 
             return decision
 

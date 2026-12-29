@@ -720,6 +720,8 @@
           !hasErr
             ? dec.should_notify
               ? `<span class="tag tag-win">已弹窗</span>`
+              : item.stale_reason
+              ? `<span class="tag tag-medium">已拦截: ${esc(item.stale_reason)}</span>`
               : `<span class="tag tag-neutral">静默未弹窗</span>`
             : "",
           item.is_manual ? `<span class="tag tag-gold">手动 F8</span>` : "",

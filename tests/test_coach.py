@@ -1887,6 +1887,51 @@ def test_trigger_objective_warning_not_swallowed_during_cooldown() -> None:
     assert "小龙" in dec.reason
 
 
+def test_session_preserves_warm_idle_process_and_defers_last_direction(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    schema_file = tmp_path / "schema.json"
+    schema_file.write_text(json.dumps({"type": "object"}), encoding="utf-8")
+    cfg = AgyConfig(model="gemini-4-hydrogen-low", frames_dir=tmp_path / "frames", schema_path=schema_file)
+    session = AgyCoachSession(cfg, cwd=tmp_path)
+
+    fake_proc = MagicMock()
+    fake_proc.poll.return_value = None
+    session._proc = fake_proc
+    session._turns_in_session = 0
+
+    # Entering match with keep_pregame_plan=True keeps warm 0-turn process alive
+    with patch.object(session, "close") as m_close:
+        session.reset_match(keep_pregame_plan=True)
+        assert m_close.call_count == 0
+
+    # After turns have been consumed, reset_match closes it
+    session._turns_in_session = 2
+    with patch.object(session, "close") as m_close:
+        session.reset_match(keep_pregame_plan=True)
+        assert m_close.call_count == 1
+
+    # analyze() must not record _last_direction until mark_notified() is called
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+    ok = {
+        "status": "SUCCESS",
+        "structured_output": {
+            "should_notify": True,
+            "urgency": "high",
+            "direction": "推完中线占小龙视野",
+            "reason": "小龙即将刷新",
+            "next_objective": "小龙 0:40",
+        },
+    }
+    with patch.object(session, "start"), patch.object(session, "_send_turn", return_value=ok):
+        dec = session.analyze(snap, "小龙刷新预警", None)
+    assert dec.should_notify is True
+    assert session._last_direction == ""
+    session.mark_notified(dec.direction)
+    assert session._last_direction == "推完中线占小龙视野"
+
+
+
 
 
 

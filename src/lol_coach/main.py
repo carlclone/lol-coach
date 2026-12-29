@@ -201,6 +201,8 @@ class LiveCoachRunner:
         self._last_pick_turn = False
         self._last_locked_count = 0
         self._last_ban_count = 0
+        self._ready_check_warmed = False
+        self._pick_session_closed_for_stage2 = False
         self._in_champ_select = False
         self._pick_gen = 0
         self._pick_lock = threading.Lock()
@@ -208,6 +210,8 @@ class LiveCoachRunner:
         self._pending_pick: tuple[ChampSelectSnapshot, bool] | None = None
         self._in_game_lineup_profiles: dict[str, list[str]] | None = None
         self._last_live_champion: str = ""
+        self._ready_check_warmed = False
+        self._pick_session_closed_for_stage2 = False
 
     def start_background(self) -> threading.Thread:
         self._start_hotkey_listener()
@@ -273,6 +277,8 @@ class LiveCoachRunner:
         self._last_pick_turn = False
         self._last_locked_count = 0
         self._last_ban_count = 0
+        self._ready_check_warmed = False
+        self._pick_session_closed_for_stage2 = False
 
     def _record_pick_dispatch(self, draft: ChampSelectSnapshot, now: float) -> None:
         self._last_pick_fp = draft.pick_fingerprint()
@@ -380,12 +386,14 @@ class LiveCoachRunner:
                 self._reset_pregame_tracking()
                 self._pregame_advisor.reset_pick_session()
             elif phase == "ReadyCheck":
-                self._reset_pregame_tracking()
-                threading.Thread(
-                    target=self._pregame_advisor.warm_pick_session,
-                    daemon=True,
-                    name="bp-warm",
-                ).start()
+                if not self._ready_check_warmed:
+                    self._reset_pregame_tracking()
+                    self._ready_check_warmed = True
+                    threading.Thread(
+                        target=self._pregame_advisor.warm_pick_session,
+                        daemon=True,
+                        name="bp-warm",
+                    ).start()
             if manual_now:
                 if not self._lcu.is_connected:
                     self._overlay.show_status(
@@ -445,12 +453,18 @@ class LiveCoachRunner:
                 self._dispatch_pick_recommendation(draft, manual_now)
             return
 
-        # Pick completed: stop any pending pick recommendations and close warm pick session
-        with self._pick_lock:
-            if self._pending_pick is not None:
-                self._pending_pick = None
-            self._pick_gen += 1
-        self._pregame_advisor.reset_pick_session()
+        # Pick completed: stop any pending pick recommendations and close warm pick session once
+        if not self._pick_session_closed_for_stage2:
+            self._pick_session_closed_for_stage2 = True
+            with self._pick_lock:
+                if self._pending_pick is not None:
+                    self._pending_pick = None
+                self._pick_gen += 1
+            threading.Thread(
+                target=self._pregame_advisor.reset_pick_session,
+                daemon=True,
+                name="bp-pick-close",
+            ).start()
 
         # Stage 2: Finalized (or locked + manual F8) -> Full Tactical Briefing
         if draft.is_finalized or manual_now:
@@ -555,14 +569,14 @@ class LiveCoachRunner:
                 self._reset_pregame_tracking()
                 self._pregame_advisor.reset_pick_session()
                 self._trigger.reset()
+                self._capturer.reset()
+                # Preserve pre-game tactical plan and any pre-warmed 0-turn session before warming!
+                self._session.reset_match(keep_pregame_plan=True)
                 threading.Thread(
                     target=self._session.warm_session,
                     daemon=True,
                     name="ingame-warm",
                 ).start()
-                self._capturer.reset()
-                # Preserve pre-game tactical plan generated during Champ Select!
-                self._session.reset_match(keep_pregame_plan=True)
                 self._in_game_lineup_profiles = None
                 if self._cfg.pregame.enabled and self._cfg.pregame.analyze_teammates:
                     try:
@@ -727,6 +741,7 @@ class LiveCoachRunner:
                     coach_decision.reason,
                 )
                 if coach_decision.should_notify and coach_decision.direction:
+                    self._session.mark_notified(coach_decision.direction)
                     self._overlay.show_decision(coach_decision, game_time_str)
 
             self._stop_event.wait(self._cfg.trigger.poll_interval_sec)
