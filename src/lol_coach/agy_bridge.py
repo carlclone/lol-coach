@@ -617,7 +617,6 @@ class AgyCoachSession:
 
         exe = _resolve_agy_exe(self._cfg)
 
-        self._cfg.frames_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
             exe,
             "--input-format",
@@ -626,8 +625,6 @@ class AgyCoachSession:
             "stream-json",
             "--model",
             self._cfg.model,
-            "--add-dir",
-            str(self._cfg.frames_dir.resolve()),
             "--json-schema",
             str(self._cfg.schema_path.resolve()),
             "--disable-slash-commands",
@@ -759,18 +756,19 @@ class AgyCoachSession:
 
         if self._turns_in_session == 0:
             lines.append(
-                "你是一位王者段位英雄联盟实时宏观教练，只看全局大方向，不教微操。"
-                "【限时极速响应要求】玩家正在实时对局中，战机瞬息万变，务必在数秒内直接输出精炼 JSON，不要长篇思考！"
-                "你的建议会显示在游戏顶部极简文字条上，必须极短、可执行、有因果。"
+                "你是一位王者段位英雄联盟实时宏观教练，只规划【未来约 1 分钟（45~90 秒）的下一阶段行动】，不教瞬时微操。"
+                "【限时极速响应要求】玩家正在实时对局，必须禁止调用任何工具（包括 read_file），仅依据下方实时战况 JSON 直接输出精炼 JSON，确保数秒内返回！"
+                "你的建议会显示在游戏顶部极简文字条上，必须提前量充足、可执行、有因果。"
             )
             lines.append(
                 "严格遵守：\n"
-                "1. 若本轮提供了全屏游戏截图路径，先用 read_file 查看该图（使用 medium 分辨率即可，兼顾速度与小地图/血条清晰度），"
-                "结合主画面（兵线/血蓝/大招）与右下角小地图（站位/人数差/资源动向）做判断。\n"
-                "2. direction <= 24 个中文字符，直接给明确动作（例如：推完中线抢小龙河道视野，别去上路）。\n"
-                "3. reason <= 30 个中文字符，点明核心依据（敌方位置/人数差/兵线/龙时间/装备差）。\n"
-                "4. 若局势平稳、与上条大方向一致且非手动询问，设 should_notify=false。\n"
-                "5. 严禁编造画面和战况数据里没有的信息。"
+                "1. 【时间尺度铁律】分析结果存在数秒延迟，严禁输出 10 秒内就会过期的瞬时操作（如“立刻回头打”、“现在TP接这波炮车”、“马上交闪现”）。"
+                "请始终规划【接下来 45~90 秒】该完成的节奏链条（例如：下波线推完提前回城补装、提前占小龙/巢虫河道视野、转边线吃线避战、等关键大招/装备节点再接团）。\n"
+                "2. 【纯数据极速直出】严禁调用任何工具，仅基于实时战况 JSON（时间/双方等级与成装/血蓝/金币/复活倒计时/资源刷新倒计时/近期击杀与推塔事件）与既定战术做判断。\n"
+                "3. direction <= 28 个中文字符，直接给出未来 1 分钟内的清晰行动路线（例如：下波推完回城补装，提前占小龙视野不硬接）。\n"
+                "4. reason <= 30 个中文字符，点明核心依据（资源倒计时/装备差/等级差/金币与血蓝/阵亡时间差）。\n"
+                "5. 若局势平稳、未来 1 分钟方向与上条一致且非手动询问，设 should_notify=false。\n"
+                "6. 严禁编造战况数据里没有的信息（例如不要臆测视野内具体站位，聚焦数据可见的节奏与资源时间窗）。"
             )
             if self._pregame_plan is not None and self._pregame_plan.role_identity:
                 p = self._pregame_plan
@@ -804,15 +802,11 @@ class AgyCoachSession:
                 lines.append(f"【上一条已提示方向】{self._last_direction}")
 
         if is_opening:
-            lines.append("【阶段】开局初始化：结合局前定位与开局站位，给出前 3 分钟第一波最关键的对线/河道执行方向，设为 should_notify=true。")
+            lines.append("【阶段】开局初始化：结合局前定位与阵容发力期，给出前 3 分钟第一波最关键的对线/河道/3分钟河蟹与首波回城节奏，设为 should_notify=true。")
         elif is_manual:
-            lines.append("【阶段】玩家手动热键询问：必须给出当前最该立刻执行的大方向，设为 should_notify=true。")
+            lines.append("【阶段】玩家手动热键询问：必须给出从现在起【未来 1 分钟】最该执行的宏观行动路线，设为 should_notify=true。")
 
         lines.append(f"【触发原因】{trigger_reason}")
-        if screen_path is not None and screen_path.exists():
-            lines.append(f"【全屏游戏截图路径】{screen_path.resolve()} （先用 read_file(medium分辨率) 快速看主画面与右下角小地图后立刻直出决策）")
-        else:
-            lines.append("【游戏截图】本轮未截取画面（游戏不在前台），请仅基于实时战况数据做宏观推演。")
         lines.append(f"【实时战况JSON】{compact_json}")
         return "\n".join(lines)
 

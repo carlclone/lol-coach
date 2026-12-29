@@ -49,9 +49,9 @@ class AgyConfig:
     https_proxy: str = "http://127.0.0.1:7890"
     model: str = "gemini-4-hydrogen-low"
     opening_model: str = ""
-    timeout_sec: float = 35.0
+    timeout_sec: float = 25.0
     pregame_timeout_sec: float = 45.0
-    max_turns_per_session: int = 18
+    max_turns_per_session: int = 8
     frames_dir: Path = Path("runtime/frames")
     schema_path: Path = Path("config/decision_schema.json")
     champ_pick_schema_path: Path = Path("config/champ_pick_schema.json")
@@ -79,7 +79,7 @@ class TriggerConfig:
     poll_interval_sec: float = 1.0
     min_cooldown_sec: float = 25.0
     periodic_fallback_sec: float = 60.0
-    objective_lead_sec: int = 50
+    objective_lead_sec: int = 80
     hotkey: str = "f8"
     plan_hotkey: str = "f7"
     first_dragon_sec: int = 300

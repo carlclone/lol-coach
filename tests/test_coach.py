@@ -43,7 +43,11 @@ from lol_coach.lcu_client import (
     parse_champ_select_session,
     parse_gameflow_lineup,
 )
-from lol_coach.main import _sample_mock_champ_select, _sample_mock_raw_game_data
+from lol_coach.main import (
+    _check_decision_staleness,
+    _sample_mock_champ_select,
+    _sample_mock_raw_game_data,
+)
 from lol_coach.overlay import ClickThroughOverlay
 from lol_coach.trigger import EventTrigger
 from lol_coach.vision import generate_mock_screen
@@ -60,14 +64,17 @@ def test_load_default_config_for_1680x1050_and_proxy() -> None:
     assert cfg.overlay.history_max_items == 8
     assert cfg.overlay.plan_button_enabled is True
     assert cfg.trigger.plan_hotkey == "f7"
+    assert cfg.trigger.objective_lead_sec == 80
     assert cfg.agy.model == "gemini-4-hydrogen-low"
+    assert cfg.agy.timeout_sec == 25.0
+    assert cfg.agy.max_turns_per_session == 8
     assert cfg.agy.http_proxy == "http://127.0.0.1:7890"
     assert cfg.agy.https_proxy == "http://127.0.0.1:7890"
     assert cfg.agy.schema_path.exists()
     assert cfg.agy.champ_pick_schema_path.exists()
     assert cfg.agy.pregame_plan_schema_path.exists()
     assert cfg.pregame.analyze_teammates is True
-    assert cfg.pregame.teammate_recent_matches == 20
+    assert cfg.pregame.teammate_recent_matches == 10
     assert cfg.archive.enabled is True
     assert cfg.archive.archive_frames is True
     assert cfg.archive.matches_dir.name == "matches"
@@ -1503,6 +1510,98 @@ def test_matchup_stats_provider_and_prompt_injection(tmp_path: Path) -> None:
         assert "【外部对位胜率与中野2v2数据】" in sent_prompt
         assert "艾克 56.0%" in sent_prompt
         assert "丽桑卓 52.8%" in sent_prompt
+
+
+def test_ingame_prompt_is_data_only_and_next_minute_focused(tmp_path: Path) -> None:
+    cfg = AgyConfig(model="gemini-4-hydrogen-low", frames_dir=tmp_path / "frames")
+    session = AgyCoachSession(cfg, cwd=tmp_path)
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+    screen_file = generate_mock_screen(tmp_path / "frames" / "screen_t0740.jpg")
+
+    prompt = session._build_prompt(
+        snapshot=snap,
+        trigger_reason="小龙还有约75秒刷新，提前规划未来1分钟兵线、回城与视野布局",
+        screen_path=screen_file,
+        is_opening=False,
+        is_manual=False,
+    )
+    assert "未来约 1 分钟" in prompt
+    assert "禁止调用任何工具" in prompt
+    assert "read_file(medium" not in prompt
+    assert str(screen_file.resolve()) not in prompt
+
+
+def test_trigger_skips_instant_teamfight_burst_and_uses_80s_objective_lead() -> None:
+    cfg = TriggerConfig(min_cooldown_sec=25.0, periodic_fallback_sec=60.0, objective_lead_sec=80)
+    trigger = EventTrigger(cfg)
+    raw = _sample_mock_raw_game_data()
+    raw["gameData"]["gameTime"] = 20.0
+    raw["events"]["Events"] = [{"EventID": 1, "EventName": "GameStart", "EventTime": 0.0}]
+    trigger.evaluate(parse_all_game_data(raw, cfg))
+
+    # 2 kills within 15s should NOT auto-trigger an instant teamfight callout
+    raw["gameData"]["gameTime"] = 60.0
+    raw["events"]["Events"].extend(
+        [
+            {"EventID": 2, "EventName": "ChampionKill", "EventTime": 55.0},
+            {"EventID": 3, "EventName": "ChampionKill", "EventTime": 58.0},
+        ]
+    )
+    d_tf = trigger.evaluate(parse_all_game_data(raw, cfg))
+    assert not d_tf.should_analyze
+
+    # Dragon at 300s -> 225s (75s remaining) triggers 80s lead warning
+    raw["gameData"]["gameTime"] = 225.0
+    d_obj = trigger.evaluate(parse_all_game_data(raw, cfg))
+    assert d_obj.should_analyze
+    assert "小龙" in d_obj.reason
+    assert "未来1分钟" in d_obj.reason
+
+
+def test_check_decision_staleness_guards_latency_death_and_objective() -> None:
+    cfg = TriggerConfig()
+    raw_before = _sample_mock_raw_game_data()
+    snap_before = parse_all_game_data(raw_before, cfg)
+
+    fast_dec = CoachDecision(
+        should_notify=True,
+        urgency="medium",
+        direction="推完中线回城补装，提前占小龙视野",
+        reason="小龙75秒刷新且手里有1150金",
+        next_objective="小龙 1:15",
+        duration_sec=8.5,
+    )
+    assert _check_decision_staleness(snap_before, snap_before, fast_dec, "小龙还有约75秒刷新") == ""
+
+    # Slow automatic decision suppressed, manual decision allowed
+    slow_dec = CoachDecision(
+        should_notify=True,
+        urgency="medium",
+        direction="推完中线回城",
+        reason="耗时过长测试",
+        next_objective="小龙",
+        duration_sec=22.4,
+    )
+    assert "耗时过长" in _check_decision_staleness(snap_before, snap_before, slow_dec, "定时规划")
+    assert _check_decision_staleness(snap_before, snap_before, slow_dec, "手动触发", is_manual=True) == ""
+
+    # Player died during analysis
+    raw_dead = _sample_mock_raw_game_data()
+    for p in raw_dead["allPlayers"]:
+        if p["championName"] == "Ahri":
+            p["isDead"] = True
+    snap_dead = parse_all_game_data(raw_dead, cfg)
+    assert "阵亡" in _check_decision_staleness(snap_before, snap_dead, fast_dec, "定时规划")
+
+    # Dragon killed during dragon-lead analysis
+    raw_drake = _sample_mock_raw_game_data()
+    killer_name = snap_before.enemies[-1].name
+    raw_drake["events"]["Events"].append(
+        {"EventID": 99, "EventName": "DragonKill", "EventTime": 745.0, "KillerName": killer_name, "DragonType": "Fire"}
+    )
+    snap_drake = parse_all_game_data(raw_drake, cfg)
+    assert "小龙" in _check_decision_staleness(snap_before, snap_drake, fast_dec, "小龙还有约75秒刷新")
+
 
 
 

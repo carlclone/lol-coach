@@ -43,14 +43,14 @@ executable = "agy"
 # Local proxy injected into agy CLI subprocess environment
 http_proxy = "http://127.0.0.1:7890"
 https_proxy = "http://127.0.0.1:7890"
-# Default model (Gemini Hydrogen Low)
-model = "gemini-4-hydrogen-medium"
+# Default model for fast in-game macro calls (Gemini Hydrogen Low)
+model = "gemini-4-hydrogen-low"
 # Optional model override for pre-game draft & tactical briefing (leave empty to reuse `model`)
 opening_model = "gemini-4-hydrogen-medium"
-timeout_sec = 35.0
+timeout_sec = 25.0
 pregame_timeout_sec = 45.0
 # Rotate persistent stream-json session after N turns to prevent context bloat
-max_turns_per_session = 10
+max_turns_per_session = 8
 frames_dir = "runtime/frames"
 schema_path = "config/decision_schema.json"
 champ_pick_schema_path = "config/champ_pick_schema.json"
@@ -87,8 +87,8 @@ poll_interval_sec = 1.0
 min_cooldown_sec = 25.0
 # Periodic check if nothing major happened for N seconds
 periodic_fallback_sec = 60.0
-# Warn N seconds before Dragon / Herald / Baron spawns
-objective_lead_sec = 50
+# Warn N seconds before Dragon / Herald / Baron spawns (aligns with next-1-minute macro planning)
+objective_lead_sec = 80
 # Manual instant callout hotkey (bypasses cooldown). Examples: "f8", "f9", "scroll_lock"
 hotkey = "f8"
 # Toggle the pre-game tactical briefing card on/off anytime during a match (empty to disable)

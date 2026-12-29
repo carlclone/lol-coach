@@ -22,6 +22,7 @@ from lol_coach.agy_bridge import (
 )
 from lol_coach.archive import MatchArchiveManager
 from lol_coach.collector import (
+    GameSnapshot,
     LiveClientCollector,
     format_game_time,
     parse_all_game_data,
@@ -67,6 +68,36 @@ def _match_hotkey(key: keyboard.Key | keyboard.KeyCode | None, target_name: str)
     if isinstance(key, keyboard.KeyCode) and key.char:
         return key.char.lower() == target
     return False
+
+
+def _check_decision_staleness(
+    before_snap: GameSnapshot,
+    after_snap: GameSnapshot | None,
+    decision: CoachDecision,
+    trigger_reason: str,
+    *,
+    is_manual: bool = False,
+    max_auto_latency_sec: float = 20.0,
+) -> str:
+    """Return a non-empty reason if an in-game decision has gone stale before display."""
+    if after_snap is not None and after_snap.game_ended:
+        return "对局已结束"
+    if is_manual:
+        return ""
+    if decision.duration_sec > max_auto_latency_sec:
+        return f"分析耗时过长({decision.duration_sec:.1f}s>{max_auto_latency_sec:.0f}s)"
+    if after_snap is not None:
+        if (not before_snap.active_is_dead) and after_snap.active_is_dead:
+            return "分析期间己方已阵亡"
+        before_dragons = before_snap.objectives.ally_dragons + before_snap.objectives.enemy_dragons
+        after_dragons = after_snap.objectives.ally_dragons + after_snap.objectives.enemy_dragons
+        if ("小龙" in trigger_reason or "远古龙" in trigger_reason) and after_dragons > before_dragons:
+            return "目标小龙已被击杀"
+        before_barons = before_snap.objectives.ally_barons + before_snap.objectives.enemy_barons
+        after_barons = after_snap.objectives.ally_barons + after_snap.objectives.enemy_barons
+        if "大龙" in trigger_reason and after_barons > before_barons:
+            return "目标大龙已被击杀"
+    return ""
 
 
 def _log_champ_picks(advice: ChampPickAdvice) -> None:
@@ -581,8 +612,9 @@ class LiveCoachRunner:
                         logger.warning("Fallback opening briefing failed: %s", exc)
 
                 if decision_trigger.is_manual and self._cfg.overlay.show_manual_thinking:
-                    self._overlay.show_status("正在结合全屏游戏画面分析局势...", duration_sec=8.0)
+                    self._overlay.show_status("正在分析未来 1 分钟宏观节奏...", duration_sec=6.0)
 
+                # Capture full-screen frame for post-match review archive (in-game AI uses fast data-only mode)
                 screen_path = self._capturer.capture_for_analysis(
                     game_time_sec=snap.game_time,
                     force=decision_trigger.is_manual,
@@ -603,6 +635,26 @@ class LiveCoachRunner:
                 except Exception as exc:
                     logger.exception("Failed during agy analysis: %s", exc)
                     continue
+
+                stale_reason = ""
+                if not coach_decision.raw_error and coach_decision.should_notify and coach_decision.direction:
+                    latest_snap = self._collector.fetch()
+                    stale_reason = _check_decision_staleness(
+                        snap,
+                        latest_snap,
+                        coach_decision,
+                        decision_trigger.reason,
+                        is_manual=decision_trigger.is_manual,
+                    )
+                    if stale_reason:
+                        logger.info(
+                            "[%s] Suppressed stale decision (%s, %.1fs): %s",
+                            game_time_str,
+                            stale_reason,
+                            coach_decision.duration_sec,
+                            coach_decision.direction,
+                        )
+                        coach_decision.should_notify = False
 
                 self._archive.record_analysis(
                     snapshot=snap,
