@@ -17,11 +17,11 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 100,
-      "description": "Estimated ally win probability percentage (0-100) prioritizing Mid, Jungle, and ADC matchups/profiles/autofill over Top and Support."
+      "description": "Estimated ally win probability percentage (0-100) prioritizing Mid, Jungle, and ADC lane matchup winrates, Mid-Jungle 2v2 strength, and profiles/autofill over Top and Support."
     },
     "winrate_assessment": {
       "type": "string",
-      "description": "Concise Chinese summary of current winrate/odds situation combining comp strengths/weaknesses and visible player winrates/autofill/mastery, <= 44 chars."
+      "description": "Concise Chinese summary of current winrate/odds situation combining lane matchup winrates, Mid-Jungle 2v2 strength, comp strengths/weaknesses, and visible player winrates/autofill/mastery, <= 44 chars."
     },
     "dodge_advice": {
       "type": "string",
@@ -40,7 +40,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Concise reason combining matchup counter, team synergy, and teammate profile, <= 28 chars."
+            "description": "Concise reason combining lane matchup winrate/counter, Mid-Jungle 2v2 strength, team synergy, and teammate profile, <= 32 chars."
           }
         },
         "required": ["champion", "reason"]
@@ -55,11 +55,11 @@
         "properties": {
           "champion": {
             "type": "string",
-            "description": "Recommended champion name in Chinese OUTSIDE player's preferred_pool and mastery_pool that fits the current team comp and matchup."
+            "description": "Recommended champion name in Chinese OUTSIDE player's preferred_pool and mastery_pool that fits the current team comp, lane matchup winrate, and Mid-Jungle 2v2 strength."
           },
           "reason": {
             "type": "string",
-            "description": "Concise reason why this non-pool champion fits the draft/counter/team need, <= 28 chars."
+            "description": "Concise reason highlighting lane matchup winrate/counter, Mid-Jungle 2v2 strength, and draft/team need, <= 32 chars."
           }
         },
         "required": ["champion", "reason"]

@@ -801,6 +801,10 @@ class LcuClient:
     def is_connected(self) -> bool:
         return self._client is not None
 
+    @property
+    def champ_map(self) -> dict[int, str]:
+        return dict(self._champ_map)
+
     def _ensure_connected(self) -> bool:
         with self._conn_lock:
             if self._client is not None:

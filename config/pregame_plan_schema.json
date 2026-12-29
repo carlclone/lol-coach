@@ -9,7 +9,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 100,
-      "description": "Estimated ally win probability percentage (0-100) for the finalized 10-champion lineup, weighting Mid, Jungle, and ADC much higher than Top and Support."
+      "description": "Estimated ally win probability percentage (0-100) for the finalized 10-champion lineup, weighting Mid, Jungle, and ADC lane matchup winrates and Mid-Jungle 2v2 strength much higher than Top and Support."
     },
     "winrate_assessment": {
       "type": "string",

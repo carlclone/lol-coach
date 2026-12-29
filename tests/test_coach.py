@@ -157,6 +157,8 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
         assert "可考虑秒退" in advice.dodge_advice
         assert "你是英雄联盟高分段 BP 教练" in m_send.call_args_list[0].args[0]
         assert "中路、打野、AD位" in m_send.call_args_list[0].args[0]
+        assert "对位胜率" in m_send.call_args_list[0].args[0]
+        assert "中野2v2强度" in m_send.call_args_list[0].args[0]
 
         # Second turn reuses warm session with compact delta prompt
         advice2 = advisor.recommend_champions(_sample_mock_champ_select(finalized=False))
@@ -164,6 +166,8 @@ def test_pregame_advisor_and_session_memory_handoff(tmp_path: Path) -> None:
         assert m_start.call_count == 2  # start() is a no-op when is_alive() is True in real proc
         assert "【最新BP更新】" in m_send.call_args_list[1].args[0]
         assert "中路、打野、AD位" in m_send.call_args_list[1].args[0]
+        assert "对位胜率关系" in m_send.call_args_list[1].args[0]
+        assert "中野2v2强度" in m_send.call_args_list[1].args[0]
 
         advisor.reset_pick_session()
         m_close.assert_called_once()
@@ -1231,6 +1235,120 @@ def test_pregame_persistent_display_and_hide_on_lobby_exit() -> None:
         runner._handle_pregame(manual_now=False)
         assert m_hide.call_count == 1
         assert runner._in_champ_select is False
+
+
+def test_matchup_stats_provider_and_prompt_injection(tmp_path: Path) -> None:
+    from lol_coach.matchup_stats import MatchupStatsProvider
+
+    provider = MatchupStatsProvider(enabled=True, tier="emerald_plus", timeout_sec=2.0, cache_dir=tmp_path)
+    provider.register_champ_map(
+        {
+            103: "阿狸",
+            163: "岩雀",
+            61: "奥莉安娜",
+            234: "佛耶戈",
+            64: "李青",
+            517: "塞拉斯",
+            245: "艾克",
+            127: "丽桑卓",
+        }
+    )
+    provider._ddragon_loaded = True
+
+    draft = _sample_mock_champ_select(finalized=False)
+    # In mock draft: my_pos=middle, ally_jg=佛耶戈(234), enemy_mid=奥莉安娜(61), enemy_jg=李青(64), ban includes 塞拉斯(517)
+    fake_counters = {
+        (61, "mid"): [
+            # enemy(61) wins 4500/10000 vs 阿狸(103) -> our 阿狸 wr = 55.0%
+            {"champion_id": 103, "play": 10000, "win": 4500},
+            # enemy(61) wins 4700/10000 vs 岩雀(163) -> our 岩雀 wr = 53.0%
+            {"champion_id": 163, "play": 10000, "win": 4700},
+            # banned champ 塞拉斯(517) should be filtered out
+            {"champion_id": 517, "play": 8000, "win": 3000},
+            # top non-pool counter 艾克(245) -> our wr = 56.0%
+            {"champion_id": 245, "play": 5000, "win": 2200},
+        ],
+        (64, "jungle"): [
+            # enemy(64) wins 4800/10000 vs 佛耶戈(234) -> our 佛耶戈 wr = 52.0%
+            {"champion_id": 234, "play": 10000, "win": 4800},
+        ],
+    }
+    fake_synergies = {
+        (234, "jungle"): [
+            {"synergy_champion_id": 127, "synergy_position": "MID", "play": 9200, "win_rate": 0.528},
+            {"synergy_champion_id": 103, "synergy_position": "MID", "play": 17000, "win_rate": 0.512},
+            {"synergy_champion_id": 517, "synergy_position": "MID", "play": 6000, "win_rate": 0.550},  # banned
+        ],
+        (61, "mid"): [
+            {"synergy_champion_id": 64, "synergy_position": "JUNGLE", "play": 8500, "win_rate": 0.504},
+        ],
+    }
+
+    with (
+        patch.object(provider, "_fetch_counters", side_effect=lambda cid, pos: fake_counters.get((cid, pos), [])),
+        patch.object(provider, "_fetch_synergies", side_effect=lambda cid, pos: fake_synergies.get((cid, pos), [])),
+    ):
+        ctx = provider.build_draft_context(draft)
+
+    assert ctx["source"] == "OP.GG(emerald_plus)"
+    lane = ctx["lane_matchup"]
+    assert lane["enemy_lane_champ"] == "奥莉安娜"
+    assert lane["pool_vs_enemy"][0].startswith("阿狸 55.0%")
+    assert any(x.startswith("岩雀 53.0%") for x in lane["pool_vs_enemy"])
+    assert all("塞拉斯" not in x for x in lane["top_counters"])
+    assert lane["top_counters"][0].startswith("艾克 56.0%")
+
+    mj = ctx["mid_jungle_2v2"]
+    assert mj["best_mid_with_ally_jg"]["ally_jungle"] == "佛耶戈"
+    assert mj["best_mid_with_ally_jg"]["top_synergies"][0].startswith("丽桑卓 52.8%")
+    assert all("塞拉斯" not in x for x in mj["best_mid_with_ally_jg"]["top_synergies"])
+    assert mj["enemy_pair_synergy"].startswith("奥莉安娜+李青 50.4%")
+    assert mj["jungle_matchup"].startswith("佛耶戈 vs 李青 52.0%")
+
+    # Disabled provider returns empty dict
+    disabled = MatchupStatsProvider(enabled=False)
+    assert disabled.build_draft_context(draft) == {}
+
+    # Verify AgyPreGameAdvisor injects matchup_stats into prompt
+    cfg = load_config()
+    assert cfg.pregame.matchup_stats_enabled is True
+    assert cfg.pregame.matchup_stats_tier == "emerald_plus"
+    assert cfg.pregame.matchup_stats_timeout_sec == 3.5
+    advisor = AgyPreGameAdvisor(cfg.agy, cwd=tmp_path, matchup_stats=provider)
+    fake_pick_result = {
+        "status": "SUCCESS",
+        "structured_output": {
+            "draft_summary": "缺AP先手",
+            "swap_suggestion": "无需换位",
+            "teammate_notes": "",
+            "win_probability": 51,
+            "winrate_assessment": "对位奥莉安娜占优，中野2v2不虚",
+            "dodge_advice": "建议正常对局：中野节奏占优",
+            "recommendations": [
+                {"champion": "阿狸", "reason": "对位发条55%胜率且配佛耶戈2v2强"},
+                {"champion": "岩雀", "reason": "对位发条53%且限制盲僧进场"},
+            ],
+            "unfamiliar_recommendations": [
+                {"champion": "艾克", "reason": "对位发条56%胜率线权压制"},
+                {"champion": "丽桑卓", "reason": "配佛耶戈中野2v2胜率52.8%"},
+                {"champion": "加里奥", "reason": "支援快保中野2v2强度"},
+            ],
+        },
+    }
+    with (
+        patch.object(provider, "_fetch_counters", side_effect=lambda cid, pos: fake_counters.get((cid, pos), [])),
+        patch.object(provider, "_fetch_synergies", side_effect=lambda cid, pos: fake_synergies.get((cid, pos), [])),
+        patch.object(advisor._pick_proc, "start"),
+        patch.object(advisor._pick_proc, "is_alive", return_value=False),
+        patch.object(advisor._pick_proc, "send_turn", return_value=fake_pick_result) as m_send,
+    ):
+        advice = advisor.recommend_champions(draft)
+        assert advice.recommendations[0].champion == "阿狸"
+        sent_prompt = m_send.call_args.args[0]
+        assert "【外部对位胜率与中野2v2数据】" in sent_prompt
+        assert "艾克 56.0%" in sent_prompt
+        assert "丽桑卓 52.8%" in sent_prompt
+
 
 
 

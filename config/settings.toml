@@ -74,6 +74,12 @@ analyze_teammates = true
 teammate_recent_matches = 20
 # Auto-generate full tactical briefing at 0:15 if coach was launched after Champ Select
 fallback_briefing_in_game = true
+# Fetch live lane matchup winrates & Mid-Jungle 2v2 synergies from OP.GG during BP
+matchup_stats_enabled = true
+# OP.GG rank tier for matchup & synergy statistics (e.g. emerald_plus, diamond_plus, master_plus)
+matchup_stats_tier = "emerald_plus"
+# Fast HTTP timeout (seconds) for OP.GG stats so BP recommendations stay responsive
+matchup_stats_timeout_sec = 3.5
 
 [trigger]
 poll_interval_sec = 1.0

@@ -69,6 +69,9 @@ class PreGameConfig:
     analyze_teammates: bool = True
     teammate_recent_matches: int = 20
     fallback_briefing_in_game: bool = True
+    matchup_stats_enabled: bool = True
+    matchup_stats_tier: str = "emerald_plus"
+    matchup_stats_timeout_sec: float = 3.5
 
 
 @dataclass(slots=True)

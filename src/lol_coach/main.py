@@ -34,6 +34,7 @@ from lol_coach.lcu_client import (
     PositionStat,
     parse_champ_select_session,
 )
+from lol_coach.matchup_stats import MatchupStatsProvider
 from lol_coach.overlay import ClickThroughOverlay
 from lol_coach.trigger import EventTrigger
 from lol_coach.vision import (
@@ -132,7 +133,18 @@ class LiveCoachRunner:
         self._lcu = LcuClient(cfg.pregame)
         self._trigger = EventTrigger(cfg.trigger)
         self._capturer = ScreenCapturer(cfg.display, cfg.capture, cfg.agy.frames_dir)
-        self._pregame_advisor = AgyPreGameAdvisor(cfg.agy, cwd=cfg.root_dir)
+        self._matchup_stats = MatchupStatsProvider(
+            enabled=cfg.pregame.matchup_stats_enabled,
+            tier=cfg.pregame.matchup_stats_tier,
+            timeout_sec=cfg.pregame.matchup_stats_timeout_sec,
+            proxy=cfg.agy.https_proxy or cfg.agy.http_proxy,
+            cache_dir=cfg.root_dir / "runtime",
+        )
+        self._pregame_advisor = AgyPreGameAdvisor(
+            cfg.agy,
+            cwd=cfg.root_dir,
+            matchup_stats=self._matchup_stats,
+        )
         self._session = AgyCoachSession(cfg.agy, cwd=cfg.root_dir)
         self._archive = MatchArchiveManager(cfg.archive, cfg.agy)
         self._hotkey_listener: keyboard.Listener | None = None
@@ -341,6 +353,8 @@ class LiveCoachRunner:
             return
 
         self._in_champ_select = True
+        if self._lcu.champ_map:
+            self._matchup_stats.register_champ_map(self._lcu.champ_map)
 
         # Stage 1: Before locking in -> Role-Swap Analysis (PLANNING) & Proactive Hero Recommendation
         if not draft.my_pick_completed:
@@ -1016,7 +1030,14 @@ def _cmd_preview_overlay(cfg: AppConfig, seconds: float) -> int:
 
 
 def _cmd_mock_pregame(cfg: AppConfig, stage: str, use_agy: bool, show_overlay: bool) -> int:
-    advisor = AgyPreGameAdvisor(cfg.agy, cwd=cfg.root_dir)
+    matchup_stats = MatchupStatsProvider(
+        enabled=cfg.pregame.matchup_stats_enabled,
+        tier=cfg.pregame.matchup_stats_tier,
+        timeout_sec=cfg.pregame.matchup_stats_timeout_sec,
+        proxy=cfg.agy.https_proxy or cfg.agy.http_proxy,
+        cache_dir=cfg.root_dir / "runtime",
+    )
+    advisor = AgyPreGameAdvisor(cfg.agy, cwd=cfg.root_dir, matchup_stats=matchup_stats)
     pick_advice: ChampPickAdvice | None = None
     plan: PreGamePlan | None = None
 

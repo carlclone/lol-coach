@@ -16,6 +16,7 @@ from typing import Any
 from lol_coach.collector import GameSnapshot
 from lol_coach.config import AgyConfig
 from lol_coach.lcu_client import ChampSelectSnapshot
+from lol_coach.matchup_stats import MatchupStatsProvider
 
 logger = logging.getLogger(__name__)
 
@@ -317,15 +318,28 @@ class _StreamJsonProcess:
 class AgyPreGameAdvisor:
     """Runs pre-game hero recommendations (persistent warm session) and tactical briefings."""
 
-    def __init__(self, cfg: AgyConfig, cwd: Path) -> None:
+    def __init__(
+        self,
+        cfg: AgyConfig,
+        cwd: Path,
+        *,
+        matchup_stats: MatchupStatsProvider | None = None,
+    ) -> None:
         self._cfg = cfg
         self._cwd = cwd
+        self._matchup_stats = matchup_stats
         self._pick_proc = _StreamJsonProcess(cfg, cwd)
         self._pick_turns = 0
         self._pick_lock = threading.Lock()
 
     def warm_pick_session(self) -> None:
-        """Pre-start the persistent BP pick session in the background to eliminate cold-start delay."""
+        """Pre-start the persistent BP pick session and warm matchup stats index in the background."""
+        if self._matchup_stats is not None:
+            threading.Thread(
+                target=self._matchup_stats.warm,
+                daemon=True,
+                name="opgg-warm",
+            ).start()
         with self._pick_lock:
             if self._pick_proc.is_alive():
                 return
@@ -346,37 +360,60 @@ class AgyPreGameAdvisor:
 
     def close(self) -> None:
         self.reset_pick_session()
+        if self._matchup_stats is not None:
+            self._matchup_stats.close()
 
-    def _build_pick_prompt(self, draft: ChampSelectSnapshot, *, is_first_turn: bool) -> str:
+    def _fetch_matchup_context(self, draft: ChampSelectSnapshot) -> dict[str, Any]:
+        if self._matchup_stats is None or not self._matchup_stats.enabled:
+            return {}
+        try:
+            return self._matchup_stats.build_draft_context(draft)
+        except Exception as exc:
+            logger.debug("Matchup stats lookup skipped: %s", exc)
+            return {}
+
+    def _build_pick_prompt(
+        self,
+        draft: ChampSelectSnapshot,
+        *,
+        is_first_turn: bool,
+        matchup_stats: dict[str, Any] | None = None,
+    ) -> str:
         draft_json = json.dumps(draft.to_compact_dict(), ensure_ascii=False)
+        stats_line = (
+            f"\n【外部对位胜率与中野2v2数据】{json.dumps(matchup_stats, ensure_ascii=False)}"
+            if matchup_stats
+            else ""
+        )
         if not is_first_turn:
             return (
                 "【最新BP更新】【限时5秒内极速返回】玩家正在 BP 倒计时，务必立刻直出简短 JSON，不要反复推敲，否则选人结束后才返回毫无意义。\n"
-                "请结合最新已选/预选/禁用/分路与队友画像变化，更新：换位建议、队友画像、实时胜算（win_probability 0-100，"
-                "权重向【中路、打野、AD位】倾斜，上辅权重低；winrate_assessment 简短胜率情况）、"
+                "请结合最新已选/预选/禁用/分路、队友画像变化，以及【对位胜率关系】和【中野2v2强度】（优先参考外部 OP.GG 数据），更新："
+                "换位建议、队友画像、实时胜算（win_probability 0-100，权重向【中路、打野、AD位】倾斜，上辅权重低；winrate_assessment 简短胜率情况）、"
                 "秒退建议（dodge_advice：<40%强烈建议秒退，40-44%可考虑秒退，>=45%建议正常对局），"
-                "以及 recommendations（2~3个熟练池英雄）和 unfamiliar_recommendations（3个非熟练池但切合阵容的英雄）。"
+                "以及 recommendations（2~3个熟练池英雄）和 unfamiliar_recommendations（3个非熟练池但切合阵容/对位克制/中野2v2强势的英雄），理由中简明体现对位胜率或中野2v2强度。"
                 "严禁推荐已禁用/已选英雄，两组勿重复，全部简短中文。\n"
-                f"【当前选人JSON】{draft_json}"
+                f"【当前选人JSON】{draft_json}{stats_line}"
             )
         return (
             "你是英雄联盟高分段 BP 教练。\n"
             "【限时极速响应要求】玩家正在 BP 选人倒计时中（仅剩十余秒就会锁定），请务必在 5 秒内直接输出 JSON！"
             "不要长篇思考或反复推敲，所有字段用极简中文短语，确保在选人结束前返回。\n"
-            "请根据双方已选/预选/禁用、玩家分路与英雄池、以及 ally_profiles 队友画像，输出：\n"
+            "请根据双方已选/预选/禁用、玩家分路与英雄池、ally_profiles 队友画像，以及外部 OP.GG 对位胜率与中野2v2数据（如有），输出：\n"
             "1. swap_suggestion：结合分路匹配与 ally_profiles 主玩/补位标记判断是否换位；无换位机会或路人匿名简写“无需换位”。\n"
             "2. teammate_notes：提炼绝活队友/补位预警/练英雄提示；全匿名无信号可留空字符串。\n"
-            "3. 严禁对“匿名路人”编造战绩或熟练度，只依据 JSON 真实字段。\n"
+            "3. 严禁对“匿名路人”编造战绩或熟练度，只依据 JSON 真实字段；外部对位/协同胜率仅引用提供的真实数据，无数据时结合版本常识判断且不编造精确百分比。\n"
             "4. win_probability（0-100整数）、winrate_assessment（<=44字）与 dodge_advice（<=40字）：\n"
-            "   - 权重重点向【中路、打野、AD位】倾斜，上辅权重较低，非极端情况不因上辅单一劣势建议秒退。\n"
+            "   - 权重重点向【中路、打野、AD位】倾斜，充分纳入【对位胜率关系】与【中野2v2强度】（抢线权/河道巢虫2v2作战力/中野组合协同）；上辅权重较低，非极端情况不因上辅单一劣势建议秒退。\n"
             "   - dodge_advice：<40输出“强烈建议秒退：<原因>”；40~44输出“可考虑秒退：<原因>”；>=45输出“建议正常对局：<原因>”。\n"
-            "5. recommendations（2~3个）：优先从 preferred_pool/mastery_pool 选契合阵容的英雄；池空或全被ban/选再给版本万金油。\n"
-            "6. unfamiliar_recommendations（固定3个）：从 preferred_pool 和 mastery_pool 之外选3个最切合当前阵容/克制关系的英雄，勿与 recommendations 重复。\n"
+            "5. recommendations（2~3个）：优先从 preferred_pool/mastery_pool 选兼顾【对位胜率优势】、【中野2v2强度】与阵容契合的英雄；池空或全被ban/选再给版本万金油。reason 需简明体现对位胜率/克制或中野2v2强度（有外部数据时可简带胜率）。\n"
+            "6. unfamiliar_recommendations（固定3个）：从 preferred_pool 和 mastery_pool 之外选3个最切合当前阵容、对位胜率克制明显或中野2v2强度极高的英雄，勿与 recommendations 重复，reason 同样简明体现对位胜率或中野2v2优势。\n"
             "7. 两组均严禁推荐已禁用（bans）或已选走的英雄。\n"
-            f"【当前选人JSON】{draft_json}"
+            f"【当前选人JSON】{draft_json}{stats_line}"
         )
 
     def recommend_champions(self, draft: ChampSelectSnapshot) -> ChampPickAdvice:
+        matchup_stats = self._fetch_matchup_context(draft)
         with self._pick_lock:
             if self._pick_turns >= 12 or not self._pick_proc.is_alive():
                 if self._pick_turns > 0:
@@ -389,7 +426,11 @@ class AgyPreGameAdvisor:
                 schema_path=self._cfg.champ_pick_schema_path,
             )
             is_first = self._pick_turns == 0
-            prompt = self._build_pick_prompt(draft, is_first_turn=is_first)
+            prompt = self._build_pick_prompt(
+                draft,
+                is_first_turn=is_first,
+                matchup_stats=matchup_stats,
+            )
 
             t0 = time.monotonic()
             result_payload = self._pick_proc.send_turn(prompt, timeout=self._cfg.pregame_timeout_sec)
@@ -438,7 +479,11 @@ class AgyPreGameAdvisor:
             )
 
     def generate_plan_from_draft(self, draft: ChampSelectSnapshot) -> PreGamePlan:
-        draft_json = json.dumps(draft.to_compact_dict(), ensure_ascii=False)
+        compact = draft.to_compact_dict()
+        matchup_stats = self._fetch_matchup_context(draft)
+        if matchup_stats:
+            compact["matchup_stats"] = matchup_stats
+        draft_json = json.dumps(compact, ensure_ascii=False)
         return self._generate_plan_from_payload(draft_json, source_label="选人定阵阶段")
 
     def generate_plan_from_live(
@@ -476,9 +521,9 @@ class AgyPreGameAdvisor:
             "请基于双方 10 人完整阵容"
             "（若 JSON 中附带了 ally_profiles 或 player_profiles 双方熟练度/近期位置胜率/补位画像，请一并结合），"
             "为玩家生成胜算评估与一份结构化、可直接照做的本局战术简报：\n"
-            "1. win_probability（0-100 整数）：综合 10 人阵容克制、团战协同与可见玩家胜率/熟练度/补位标记，客观估算己方本局胜率；"
-            "评估权重重点向【中路、打野、AD位】倾斜（三核心C位与节奏位的克制、熟练度与补位影响最大），上单与辅助权重较低。\n"
-            "2. winrate_assessment（<=44字）：简明总结本局胜算与胜率情况（优先点明中野AD核心位的优劣势、风险或绝活点）。\n"
+            "1. win_probability（0-100 整数）：综合 10 人阵容克制、对位胜率关系、中野 2v2 强度、团战协同与可见玩家胜率/熟练度/补位标记，客观估算己方本局胜率；"
+            "评估权重重点向【中路、打野、AD位】倾斜（三核心C位与节奏位的对位胜率、中野2v2强度、熟练度与补位影响最大），上单与辅助权重较低。\n"
+            "2. winrate_assessment（<=44字）：简明总结本局胜算与胜率情况（优先点明中野AD核心位的对位胜率、中野2v2强弱、风险或绝活点）。\n"
             f"3. dodge_advice（<=40字）：{dodge_rule}\n"
             "4. role_identity：明确玩家在这套 10 人阵容里的核心身份定位（如主C/副C/开团先手/边线单带/保排反手）。\n"
             "5. skill_tips：本英雄最核心的技能用法提示（Q/W/E/R/被动核心连招、机制细节，以及针对敌方阵容必须捏住的关键技能）。\n"
