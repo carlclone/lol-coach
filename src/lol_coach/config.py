@@ -28,6 +28,8 @@ class CaptureConfig:
 class OverlayConfig:
     x: int = 500
     y: int = 58
+    pregame_x: int | None = None
+    pregame_y: int | None = None
     width: int = 680
     alpha: float = 0.88
     display_seconds: float = 25.0

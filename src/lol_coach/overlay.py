@@ -37,6 +37,8 @@ VISION_URGENCY_COLORS = {
     "low": ("#64748B", "#1E293B", "#CBD5E1"),
 }
 
+PREGAME_VIEWS = frozenset({"champ_picks", "pregame_plan"})
+
 
 @dataclass(slots=True)
 class _HistoryEntry:
@@ -117,6 +119,11 @@ class ClickThroughOverlay:
         self._root: tk.Tk | None = None
         self._hide_after_id: str | None = None
         self._accent_bar: tk.Frame | None = None
+        self._top_row: tk.Frame | None = None
+        self._bottom_row: tk.Frame | None = None
+        self._controls_frame: tk.Frame | None = None
+        self._drag_lbl: tk.Label | None = None
+        self._collapse_btn: tk.Label | None = None
         self._badge_lbl: tk.Label | None = None
         self._direction_lbl: tk.Label | None = None
         self._reason_lbl: tk.Label | None = None
@@ -132,6 +139,12 @@ class ClickThroughOverlay:
             "none", "decision", "vision", "status", "champ_picks", "pregame_plan", "history_panel"
         ] = "none"
         self._is_visible: bool = False
+        self._pregame_x: int = cfg.x if cfg.pregame_x is None else cfg.pregame_x
+        self._pregame_y: int = cfg.y if cfg.pregame_y is None else cfg.pregame_y
+        self._pregame_collapsed: bool = False
+        self._drag_origin_pointer: tuple[int, int] | None = None
+        self._drag_origin_win: tuple[int, int] | None = None
+        self._drag_moved: bool = False
 
     def show_decision(self, decision: CoachDecision, game_time: str) -> None:
         self._cmd_q.put(
@@ -228,9 +241,10 @@ class ClickThroughOverlay:
         content = tk.Frame(outer, bg="#0B1220", padx=12, pady=7)
         content.pack(side="left", fill="both", expand=True)
 
-        # Row 1: Badge + Main Title / Direction
+        # Row 1: Badge + Main Title / Direction + Pre-game Controls (drag + collapse)
         top_row = tk.Frame(content, bg="#0B1220")
         top_row.pack(fill="x", anchor="w")
+        self._top_row = top_row
 
         badge = tk.Label(
             top_row,
@@ -243,6 +257,49 @@ class ClickThroughOverlay:
         )
         badge.pack(side="left", padx=(0, 8))
         self._badge_lbl = badge
+
+        controls = tk.Frame(top_row, bg="#0B1220")
+        self._controls_frame = controls
+
+        drag_lbl = tk.Label(
+            controls,
+            text="⋮⋮ 拖动",
+            bg="#132036",
+            fg="#94A3B8",
+            font=(self._cfg.font_family, 8),
+            padx=6,
+            pady=1,
+            cursor="fleur",
+        )
+        drag_lbl.pack(side="left", padx=(0, 4))
+        self._drag_lbl = drag_lbl
+
+        collapse_btn = tk.Label(
+            controls,
+            text="收起 ▴",
+            bg="#1E293B",
+            fg="#E2E8F0",
+            font=(self._cfg.font_family, 8, "bold"),
+            padx=7,
+            pady=1,
+            cursor="hand2",
+        )
+        collapse_btn.pack(side="left")
+        self._collapse_btn = collapse_btn
+
+        def _on_collapse_click(_event: tk.Event[Any]) -> str:
+            self._toggle_pregame_collapsed()
+            return "break"
+
+        def _on_collapse_enter(_event: tk.Event[Any]) -> None:
+            collapse_btn.configure(bg="#334155", fg="#FFFFFF")
+
+        def _on_collapse_leave(_event: tk.Event[Any]) -> None:
+            collapse_btn.configure(bg="#1E293B", fg="#E2E8F0")
+
+        collapse_btn.bind("<Button-1>", _on_collapse_click)
+        collapse_btn.bind("<Enter>", _on_collapse_enter)
+        collapse_btn.bind("<Leave>", _on_collapse_leave)
 
         direction = tk.Label(
             top_row,
@@ -260,6 +317,7 @@ class ClickThroughOverlay:
         # Row 2: Reason + Meta (for slim in-game mode)
         bottom_row = tk.Frame(content, bg="#0B1220")
         bottom_row.pack(fill="x", anchor="w", pady=(3, 0))
+        self._bottom_row = bottom_row
 
         reason = tk.Label(
             bottom_row,
@@ -288,6 +346,11 @@ class ClickThroughOverlay:
         # Expandable detail rows (used only in pre-game pick / tactical briefing mode)
         detail = tk.Frame(content, bg="#0B1220")
         self._detail_frame = detail
+
+        for widget in (outer, accent, content, bottom_row, reason, meta, detail, controls):
+            self._bind_drag_events(widget)
+        for header_widget in (top_row, badge, direction, drag_lbl):
+            self._bind_drag_events(header_widget, allow_double_click_toggle=True)
 
         root.geometry(f"{self._cfg.width}x66+{self._cfg.x}+{self._cfg.y}")
         root.update_idletasks()
@@ -377,8 +440,151 @@ class ClickThroughOverlay:
             return f"{prefix} {self._plan_hotkey}"
         return prefix
 
+    def _is_pregame_view(self, view: str | None = None) -> bool:
+        target = self._current_view if view is None else view
+        return target in PREGAME_VIEWS
+
+    def _bind_drag_events(
+        self,
+        widget: tk.Misc,
+        *,
+        allow_double_click_toggle: bool = False,
+    ) -> None:
+        widget.bind("<ButtonPress-1>", self._on_drag_start)
+        widget.bind("<B1-Motion>", self._on_drag_motion)
+        widget.bind("<ButtonRelease-1>", self._on_drag_end)
+        if allow_double_click_toggle:
+            widget.bind("<Double-Button-1>", self._on_header_double_click)
+
+    def _on_drag_start(self, event: tk.Event[Any]) -> None:
+        if not self._is_pregame_view():
+            return
+        self._drag_origin_pointer = (int(event.x_root), int(event.y_root))
+        self._drag_origin_win = (self._pregame_x, self._pregame_y)
+        self._drag_moved = False
+
+    def _on_drag_motion(self, event: tk.Event[Any]) -> None:
+        if (
+            not self._is_pregame_view()
+            or self._drag_origin_pointer is None
+            or self._drag_origin_win is None
+        ):
+            return
+        dx = int(event.x_root) - self._drag_origin_pointer[0]
+        dy = int(event.y_root) - self._drag_origin_pointer[1]
+        if abs(dx) >= 2 or abs(dy) >= 2:
+            self._drag_moved = True
+        self._set_pregame_position(
+            self._drag_origin_win[0] + dx,
+            self._drag_origin_win[1] + dy,
+        )
+
+    def _on_drag_end(self, _event: tk.Event[Any]) -> None:
+        self._drag_origin_pointer = None
+        self._drag_origin_win = None
+
+    def _on_header_double_click(self, _event: tk.Event[Any]) -> str | None:
+        if not self._is_pregame_view():
+            return None
+        self._toggle_pregame_collapsed()
+        return "break"
+
+    def _set_pregame_position(self, x: int, y: int) -> None:
+        self._pregame_x = int(x)
+        self._pregame_y = int(y)
+        if self._root is not None and self._is_visible and self._is_pregame_view():
+            self._root.geometry(f"+{self._pregame_x}+{self._pregame_y}")
+
+    def _set_pregame_collapsed(self, collapsed: bool) -> None:
+        self._pregame_collapsed = bool(collapsed)
+        if self._root is not None and self._is_visible and self._is_pregame_view():
+            self._apply_pregame_layout_state()
+            self._update_window_geometry_and_style()
+            self._refresh_plan_button_style()
+
+    def _toggle_pregame_collapsed(self) -> None:
+        self._set_pregame_collapsed(not self._pregame_collapsed)
+
+    def _apply_pregame_layout_state(self) -> None:
+        is_pregame = self._is_pregame_view()
+        if not is_pregame:
+            self._pregame_collapsed = False
+
+        if self._controls_frame is not None:
+            self._controls_frame.pack_forget()
+        if self._direction_lbl is not None:
+            self._direction_lbl.pack_forget()
+        if self._bottom_row is not None:
+            self._bottom_row.pack_forget()
+        if self._detail_frame is not None:
+            self._detail_frame.pack_forget()
+
+        if is_pregame:
+            if self._collapse_btn is not None:
+                self._collapse_btn.configure(
+                    text="展开 ▾" if self._pregame_collapsed else "收起 ▴"
+                )
+            if self._controls_frame is not None:
+                self._controls_frame.pack(side="right", padx=(8, 0))
+            if not self._pregame_collapsed:
+                if self._direction_lbl is not None:
+                    self._direction_lbl.configure(
+                        wraplength=max(220, self._cfg.width - 280)
+                    )
+                    self._direction_lbl.pack(side="left", fill="x", expand=True)
+                if self._bottom_row is not None:
+                    self._bottom_row.pack(fill="x", anchor="w", pady=(3, 0))
+                if self._detail_frame is not None and self._detail_frame.winfo_children():
+                    self._detail_frame.pack(fill="x", anchor="w", pady=(5, 2))
+        else:
+            if self._direction_lbl is not None:
+                self._direction_lbl.configure(
+                    wraplength=max(260, self._cfg.width - 170)
+                )
+                self._direction_lbl.pack(side="left", fill="x", expand=True)
+            if self._bottom_row is not None:
+                self._bottom_row.pack(fill="x", anchor="w", pady=(3, 0))
+            if self._detail_frame is not None and self._detail_frame.winfo_children():
+                self._detail_frame.pack(fill="x", anchor="w", pady=(5, 2))
+
+    def _update_window_geometry_and_style(self) -> None:
+        root = self._root
+        if root is None:
+            return
+        root.update_idletasks()
+        if self._is_pregame_view():
+            pos_x, pos_y = self._pregame_x, self._pregame_y
+            if self._pregame_collapsed:
+                win_w = min(self._cfg.width, max(200, root.winfo_reqwidth() + 8))
+                win_h = max(32, root.winfo_reqheight())
+            else:
+                screen_h = root.winfo_screenheight()
+                max_h = max(140, screen_h - max(0, pos_y) - 24)
+                win_w = self._cfg.width
+                win_h = min(max(62, root.winfo_reqheight()), max_h)
+            root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+            root.deiconify()
+            self._is_visible = True
+            root.attributes("-topmost", True)
+            self._apply_win32_noactivate(root)
+        else:
+            screen_h = root.winfo_screenheight()
+            max_h = max(140, screen_h - self._cfg.y - 24)
+            req_h = min(max(62, root.winfo_reqheight()), max_h)
+            root.geometry(f"{self._cfg.width}x{req_h}+{self._cfg.x}+{self._cfg.y}")
+            root.deiconify()
+            self._is_visible = True
+            root.attributes("-topmost", True)
+            self._apply_win32_click_through(root)
+
     def _is_history_currently_open(self) -> bool:
-        return self._is_visible and self._current_view in {"history_panel", "pregame_plan"}
+        if not self._is_visible:
+            return False
+        if self._current_view == "history_panel":
+            return True
+        if self._current_view == "pregame_plan":
+            return not self._pregame_collapsed
+        return False
 
     def _refresh_plan_button_style(self) -> None:
         if self._plan_btn_win is None or self._plan_btn_frame is None or self._plan_btn_lbl is None:
@@ -415,7 +621,9 @@ class ClickThroughOverlay:
             user32 = ctypes.windll.user32
             hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
             ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            new_style = (ex_style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_TRANSPARENT
+            new_style = (
+                ex_style | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            ) & ~WS_EX_TRANSPARENT
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
             user32.SetWindowPos(
                 hwnd,
@@ -460,6 +668,9 @@ class ClickThroughOverlay:
         self._cancel_hide_timer()
         self._is_visible = False
         self._current_view = "none"
+        self._pregame_collapsed = False
+        self._drag_origin_pointer = None
+        self._drag_origin_win = None
         if self._root is not None:
             self._root.withdraw()
         self._refresh_plan_button_style()
@@ -499,6 +710,9 @@ class ClickThroughOverlay:
             del self._decision_history[max_items:]
 
     def _toggle_history_panel(self) -> None:
+        if self._is_visible and self._is_pregame_view():
+            self._toggle_pregame_collapsed()
+            return
         if not self._has_history_content():
             self._render_status(
                 "当前暂无本局战术或历史分析（进入选人/对局后自动收录）",
@@ -569,7 +783,7 @@ class ClickThroughOverlay:
                 continue
             row = tk.Frame(self._detail_frame, bg="#0B1220")
             row.pack(fill="x", anchor="w", pady=(2, 0))
-            tk.Label(
+            tag_lbl = tk.Label(
                 row,
                 text=tag,
                 bg="#132036",
@@ -579,8 +793,9 @@ class ClickThroughOverlay:
                 pady=1,
                 width=10,
                 anchor="center",
-            ).pack(side="left", padx=(0, 8), anchor="n")
-            tk.Label(
+            )
+            tag_lbl.pack(side="left", padx=(0, 8), anchor="n")
+            body_lbl = tk.Label(
                 row,
                 text=body,
                 bg="#0B1220",
@@ -589,7 +804,10 @@ class ClickThroughOverlay:
                 anchor="w",
                 justify="left",
                 wraplength=wrap,
-            ).pack(side="left", fill="x", expand=True)
+            )
+            body_lbl.pack(side="left", fill="x", expand=True)
+            for drag_w in (row, tag_lbl, body_lbl):
+                self._bind_drag_events(drag_w)
         self._detail_frame.pack(fill="x", anchor="w", pady=(5, 2))
 
     def _render_decision(self, decision: CoachDecision, game_time: str, duration_sec: float) -> None:
@@ -670,7 +888,10 @@ class ClickThroughOverlay:
                 fg="#FEF3C7",
             )
         if self._reason_lbl:
-            self._reason_lbl.configure(text="按 F8 可根据最新 BP 重新刷新推荐")
+            hotkey_hint = f"或按 {self._plan_hotkey}" if self._plan_hotkey else ""
+            self._reason_lbl.configure(
+                text=f"可拖动移动 · 点[收起]{hotkey_hint}避免挡住客户端 · 按 F8 刷新推荐"
+            )
         if self._meta_lbl:
             self._meta_lbl.configure(text=f"{advice.duration_sec:.1f}s" if advice.duration_sec > 0 else "")
 
@@ -721,9 +942,9 @@ class ClickThroughOverlay:
                 hint_parts.append("点右上角 [战报]")
             toggle_hint = "或".join(hint_parts)
             if toggle_hint:
-                sub_text = f"局中随时{toggle_hint}呼出战术与历史分析列表 · 已同步至教练记忆"
+                sub_text = f"可拖动移动或点[收起] · 局中随时{toggle_hint}呼出战报 · 已同步至教练记忆"
             else:
-                sub_text = "已同步至局中实时教练记忆 · 进入对局后自动切换为极简文字条"
+                sub_text = "可拖动移动或点[收起] · 进入对局后自动切换为极简鼠标穿透条"
             self._reason_lbl.configure(text=sub_text)
         if self._meta_lbl:
             self._meta_lbl.configure(text=f"{plan.duration_sec:.1f}s" if plan.duration_sec > 0 else "")
@@ -986,15 +1207,8 @@ class ClickThroughOverlay:
         root = self._root
         if root is None:
             return
-        root.update_idletasks()
-        screen_h = root.winfo_screenheight()
-        max_h = max(140, screen_h - self._cfg.y - 24)
-        req_h = min(max(62, root.winfo_reqheight()), max_h)
-        root.geometry(f"{self._cfg.width}x{req_h}+{self._cfg.x}+{self._cfg.y}")
-        root.deiconify()
-        self._is_visible = True
-        root.attributes("-topmost", True)
-        self._apply_win32_click_through(root)
+        self._apply_pregame_layout_state()
+        self._update_window_geometry_and_style()
         self._refresh_plan_button_style()
 
         self._cancel_hide_timer()

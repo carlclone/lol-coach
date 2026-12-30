@@ -2323,6 +2323,145 @@ def test_death_review_archive_stats_and_web_api(tmp_path: Path) -> None:
     assert save_match_review(cfg.archive.matches_dir, "nonexistent", {}) is None
 
 
+def test_overlay_pregame_collapse_and_drag_behavior() -> None:
+    from types import SimpleNamespace
+
+    cfg = OverlayConfig(x=500, y=58, width=680, pregame_x=120, pregame_y=90)
+    ov = ClickThroughOverlay(cfg, plan_hotkey="f7")
+    assert (ov._pregame_x, ov._pregame_y) == (120, 90)
+    assert ov._pregame_collapsed is False
+
+    # 1. Dragging works in pre-game views and preserves in-game cfg.x / cfg.y
+    ov._is_visible = True
+    ov._current_view = "champ_picks"
+    ov._on_drag_start(SimpleNamespace(x_root=200, y_root=150))  # type: ignore[arg-type]
+    ov._on_drag_motion(SimpleNamespace(x_root=280, y_root=210))  # type: ignore[arg-type]
+    ov._on_drag_end(SimpleNamespace(x_root=280, y_root=210))  # type: ignore[arg-type]
+    assert (ov._pregame_x, ov._pregame_y) == (200, 150)
+    assert (cfg.x, cfg.y) == (500, 58)
+
+    # 2. Dragging is ignored during in-game views
+    ov._current_view = "decision"
+    ov._on_drag_start(SimpleNamespace(x_root=300, y_root=200))  # type: ignore[arg-type]
+    ov._on_drag_motion(SimpleNamespace(x_root=450, y_root=320))  # type: ignore[arg-type]
+    ov._on_drag_end(SimpleNamespace(x_root=450, y_root=320))  # type: ignore[arg-type]
+    assert (ov._pregame_x, ov._pregame_y) == (200, 150)
+
+    # 3. F7 / toggle_history_panel during champ_picks collapses & expands in-place
+    ov._current_view = "champ_picks"
+    ov._is_visible = True
+    ov._toggle_history_panel()
+    assert ov._pregame_collapsed is True
+    ov._toggle_history_panel()
+    assert ov._pregame_collapsed is False
+
+    # 4. Collapsing pregame_plan updates _is_history_currently_open()
+    ov._current_view = "pregame_plan"
+    assert ov._is_history_currently_open() is True
+    ov._toggle_history_panel()
+    assert ov._pregame_collapsed is True
+    assert ov._is_history_currently_open() is False
+    ov._toggle_history_panel()
+    assert ov._pregame_collapsed is False
+    assert ov._is_history_currently_open() is True
+
+    # 5. Hiding resets collapsed state for next lobby, but keeps dragged pre-game position
+    ov._set_pregame_collapsed(True)
+    ov._hide_main_window()
+    assert ov._pregame_collapsed is False
+    assert (ov._pregame_x, ov._pregame_y) == (200, 150)
+
+
+def test_overlay_pregame_tk_layout_geometry_and_win32_style() -> None:
+    import tkinter as tk
+
+    cfg = OverlayConfig(x=500, y=58, width=680, plan_button_enabled=False)
+    ov = ClickThroughOverlay(cfg, plan_hotkey="f7")
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return  # Skip GUI test on headless displays
+
+    try:
+        root.withdraw()
+        ov._root = root
+        top_row = tk.Frame(root)
+        top_row.pack(fill="x")
+        ov._top_row = top_row
+        ov._badge_lbl = tk.Label(top_row, text="")
+        ov._badge_lbl.pack(side="left")
+        ov._controls_frame = tk.Frame(top_row)
+        ov._drag_lbl = tk.Label(ov._controls_frame, text="⋮⋮ 拖动")
+        ov._drag_lbl.pack(side="left")
+        ov._collapse_btn = tk.Label(ov._controls_frame, text="收起 ▴")
+        ov._collapse_btn.pack(side="left")
+        ov._direction_lbl = tk.Label(top_row, text="")
+        ov._direction_lbl.pack(side="left", fill="x", expand=True)
+        ov._bottom_row = tk.Frame(root)
+        ov._bottom_row.pack(fill="x")
+        ov._reason_lbl = tk.Label(ov._bottom_row, text="")
+        ov._reason_lbl.pack(side="left")
+        ov._meta_lbl = tk.Label(ov._bottom_row, text="")
+        ov._meta_lbl.pack(side="right")
+        ov._detail_frame = tk.Frame(root)
+
+        with (
+            patch.object(ov, "_apply_win32_noactivate") as m_noact,
+            patch.object(ov, "_apply_win32_click_through") as m_ct,
+        ):
+            advice = ChampPickAdvice(
+                draft_summary="缺稳定AP先手",
+                recommendations=[ChampRecommendation("阿狸", "游走抓单强")],
+                duration_sec=1.2,
+            )
+            ov._render_champ_picks(advice, duration_sec=0.0)
+            assert m_noact.call_count == 1
+            assert m_ct.call_count == 0
+            assert ov._controls_frame.winfo_manager() == "pack"
+            assert ov._detail_frame.winfo_manager() == "pack"
+            assert ov._collapse_btn.cget("text") == "收起 ▴"
+
+            # Drag to a new pre-game position & collapse
+            ov._set_pregame_position(64, 140)
+            ov._set_pregame_collapsed(True)
+            assert ov._pregame_collapsed is True
+            assert ov._collapse_btn.cget("text") == "展开 ▾"
+            assert ov._detail_frame.winfo_manager() == ""
+            assert ov._bottom_row.winfo_manager() == ""
+            assert ov._direction_lbl.winfo_manager() == ""
+
+            # Incoming BP update while collapsed stays collapsed at dragged position
+            ov._render_champ_picks(advice, duration_sec=0.0)
+            assert ov._pregame_collapsed is True
+            assert ov._detail_frame.winfo_manager() == ""
+            assert (ov._pregame_x, ov._pregame_y) == (64, 140)
+
+            # Expand back restores detail rows
+            ov._set_pregame_collapsed(False)
+            assert ov._detail_frame.winfo_manager() == "pack"
+            assert ov._bottom_row.winfo_manager() == "pack"
+
+            # Transition to in-game decision switches back to click-through & hides pre-game controls
+            ov._render_decision(
+                CoachDecision(
+                    should_notify=True,
+                    urgency="medium",
+                    direction="推中线控小龙",
+                    reason="敌方打野在上路",
+                    next_objective="小龙",
+                ),
+                game_time="08:00",
+                duration_sec=0.0,
+            )
+            assert m_ct.call_count == 1
+            assert ov._controls_frame.winfo_manager() == ""
+            assert ov._pregame_collapsed is False
+    finally:
+        root.destroy()
+
+
+
 
 
 
