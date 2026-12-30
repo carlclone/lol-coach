@@ -25,6 +25,7 @@ class EventTrigger:
     def reset(self) -> None:
         self._opening_sent = False
         self._last_trigger_game_time: float = -999.0
+        self._last_death_trigger_time: float = -999.0
         self._last_seen_event_id: int = -1
         self._prev_dead: bool = False
         self._prev_major_items: set[str] = set()
@@ -80,7 +81,9 @@ class EventTrigger:
             obj_reason = self._check_objective_warnings(snap)
             if obj_reason:
                 self._last_trigger_game_time = snap.game_time
-                return TriggerDecision(should_analyze=True, reason=obj_reason)
+                if just_died:
+                    self._last_death_trigger_time = snap.game_time
+                return TriggerDecision(should_analyze=True, reason=obj_reason, is_death=just_died)
 
         # 3. High-impact live events (turret/inhib/epic monster kill)
         for ev in new_events:
@@ -88,7 +91,13 @@ class EventTrigger:
             if ev_name in {"TurretKilled", "InhibKilled", "DragonKill", "BaronKill", "HeraldKill", "AtakhanKill"}:
                 if not in_cooldown:
                     self._last_trigger_game_time = snap.game_time
-                    return TriggerDecision(should_analyze=True, reason=f"重大事件({ev_name})后规划下一步节奏")
+                    if just_died:
+                        self._last_death_trigger_time = snap.game_time
+                    return TriggerDecision(
+                        should_analyze=True,
+                        reason=f"重大事件({ev_name})后规划下一步节奏",
+                        is_death=just_died,
+                    )
 
         # 4. Teamfight burst (>= 2 champion kills within last 15s) -> fast 2-5s response handles post-fight conversion
         recent_kills = [
@@ -100,11 +109,18 @@ class EventTrigger:
         if len(recent_kills) >= 2 and any(ev.get("EventName") == "ChampionKill" for ev in new_events):
             if not in_cooldown:
                 self._last_trigger_game_time = snap.game_time
-                return TriggerDecision(should_analyze=True, reason="团战爆发后残局与资源转化判断")
+                if just_died:
+                    self._last_death_trigger_time = snap.game_time
+                return TriggerDecision(
+                    should_analyze=True,
+                    reason="团战爆发后残局与资源转化判断",
+                    is_death=just_died,
+                )
 
-        # 5. Player died -> perfect window to read next macro plan while respawning
-        if just_died and not in_cooldown:
+        # 5. Player died -> bypass regular cooldown (use short 8s debounce) so death review & pre-death frame are never lost
+        if just_died and (snap.game_time - self._last_death_trigger_time) >= 8.0:
             self._last_trigger_game_time = snap.game_time
+            self._last_death_trigger_time = snap.game_time
             return TriggerDecision(
                 should_analyze=True,
                 reason="己方阵亡，规划复活后转线与补装方向",

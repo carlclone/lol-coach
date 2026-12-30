@@ -5,6 +5,7 @@ import ctypes
 import io
 import logging
 from pathlib import Path
+import threading
 import time
 
 import mss
@@ -55,6 +56,56 @@ class ScreenCapturer:
         buf_size = max(1, int(self._mindset.pre_death_buffer_size))
         self._ring_buffer: deque[tuple[float, bytes]] = deque(maxlen=buf_size)
         self._last_buffer_mono: float = 0.0
+        self._pin_lock = threading.Lock()
+        self._pinned_frames: set[Path] = set()
+
+    def pin_frame(self, path: Path | None) -> None:
+        """Prevent an in-flight frame from being pruned while an async worker reads it."""
+        if path is None:
+            return
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        with self._pin_lock:
+            self._pinned_frames.add(resolved)
+
+    def unpin_frame(self, path: Path | None) -> None:
+        """Release a previously pinned frame so normal pruning can reclaim it."""
+        if path is None:
+            return
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        with self._pin_lock:
+            self._pinned_frames.discard(resolved)
+
+    def save_minimap_crop(self, screen_path: Path) -> Path | None:
+        """Crop the bottom-right minimap region at high JPEG quality for sharper vision tracking."""
+        if not screen_path.is_file():
+            return None
+        try:
+            with Image.open(screen_path) as img:
+                w, h = img.size
+                if w < 320 or h < 240:
+                    return None
+                # Standard LoL minimap occupies ~25-27% of screen height in the bottom-right corner
+                side = max(128, min(w, h, int(round(h * 0.27))))
+                crop_box = (w - side, h - side, w, h)
+                minimap = img.crop(crop_box)
+                out_path = self._frames_dir / f"minimap_{screen_path.stem}.jpg"
+                minimap.save(
+                    out_path,
+                    format="JPEG",
+                    quality=max(int(self._cfg.jpeg_quality), 92),
+                    optimize=True,
+                )
+            self._prune_old_frames()
+            return out_path
+        except Exception as exc:
+            logger.debug("Minimap crop skipped for %s: %s", screen_path, exc)
+            return None
 
     def _capture_fullscreen(self) -> Image.Image:
         with mss.mss() as sct:
@@ -151,14 +202,28 @@ class ScreenCapturer:
         self._last_buffer_mono = 0.0
 
     def _prune_old_frames(self) -> None:
-        files = sorted(
+        with self._pin_lock:
+            pinned = set(self._pinned_frames)
+        candidates = (
             list(self._frames_dir.glob("screen_*.jpg"))
             + list(self._frames_dir.glob("predeath_*.jpg"))
-            + list(self._frames_dir.glob("minimap_*.png")),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
+            + list(self._frames_dir.glob("minimap_*.jpg"))
+            + list(self._frames_dir.glob("minimap_*.png"))
         )
-        for stale in files[self._cfg.max_saved_frames :]:
+        sortable: list[tuple[float, Path]] = []
+        for p in candidates:
+            try:
+                sortable.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+        sortable.sort(key=lambda item: item[0], reverse=True)
+        for _, stale in sortable[self._cfg.max_saved_frames :]:
+            try:
+                resolved = stale.resolve()
+            except OSError:
+                resolved = stale
+            if resolved in pinned:
+                continue
             try:
                 stale.unlink(missing_ok=True)
             except OSError:

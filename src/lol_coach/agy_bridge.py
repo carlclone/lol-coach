@@ -358,17 +358,22 @@ class AgyPreGameAdvisor:
         *,
         matchup_stats: MatchupStatsProvider | None = None,
         learning_goals: list[str] | None = None,
+        recent_mistake_tags: list[str] | None = None,
     ) -> None:
         self._cfg = cfg
         self._cwd = cwd
         self._matchup_stats = matchup_stats
         self._learning_goals: list[str] = [g.strip() for g in (learning_goals or []) if g.strip()]
+        self._recent_mistake_tags: list[str] = [t.strip() for t in (recent_mistake_tags or []) if t.strip()]
         self._pick_proc = _StreamJsonProcess(cfg, cwd)
         self._pick_turns = 0
         self._pick_lock = threading.Lock()
 
     def set_learning_goals(self, goals: list[str]) -> None:
         self._learning_goals = [g.strip() for g in goals if g.strip()]
+
+    def set_recent_mistake_tags(self, tags: list[str]) -> None:
+        self._recent_mistake_tags = [t.strip() for t in tags if t.strip()]
 
     def warm_pick_session(self) -> None:
         """Pre-start the persistent BP pick session and warm matchup stats index in the background."""
@@ -574,6 +579,12 @@ class AgyPreGameAdvisor:
             if self._learning_goals
             else ""
         )
+        mistakes_block = (
+            f"\n【近期高频可控失误提醒（来自近10场复盘）】{'；'.join(self._recent_mistake_tags)}\n"
+            "请在 early_game 或 teamfight_plan 中针对性提醒玩家规避上述惯性失误。"
+            if self._recent_mistake_tags
+            else ""
+        )
         prompt = (
             f"你是王者段位英雄联盟战术教练。现在处于【{source_label}】，"
             f"{urgency_note}"
@@ -592,7 +603,7 @@ class AgyPreGameAdvisor:
             "9. late_game（25分钟后）：大龙/远古龙博弈与最终赢游戏条件。\n"
             "10. teamfight_plan：团战站位、进场时机、优先集火或保护对象、最需防备的敌方关键技能。\n"
             "11. compact_memory：压缩成 1~2 句话（含核心制胜条件）供局中实时 AI 继承记忆。\n"
-            f"所有内容必须紧扣具体英雄互动，极度精炼、不说套话；绝不编造匿名或缺失玩家的数据。{goals_block}\n"
+            f"所有内容必须紧扣具体英雄互动，极度精炼、不说套话；绝不编造匿名或缺失玩家的数据。{goals_block}{mistakes_block}\n"
             f"【双方阵容JSON】{lineup_json}"
         )
         data, elapsed, err = _run_oneshot_json(
@@ -639,23 +650,27 @@ class AgyCoachSession:
         cwd: Path,
         *,
         learning_goals: list[str] | None = None,
+        recent_mistake_tags: list[str] | None = None,
     ) -> None:
         self._cfg = cfg
         self._cwd = cwd
-        self._proc: subprocess.Popen[str] | None = None
-        self._events_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
-        self._stderr_tail: list[str] = []
+        self._proc = _StreamJsonProcess(cfg, cwd)
         self._turns_in_session = 0
         self._opening_plan = ""
         self._pregame_plan: PreGamePlan | None = None
         self._lineup_profiles: dict[str, list[str]] | None = None
         self._learning_goals: list[str] = [g.strip() for g in (learning_goals or []) if g.strip()]
+        self._recent_mistake_tags: list[str] = [t.strip() for t in (recent_mistake_tags or []) if t.strip()]
         self._last_direction = ""
         self._lock = threading.Lock()
 
     def set_learning_goals(self, goals: list[str]) -> None:
         with self._lock:
             self._learning_goals = [g.strip() for g in goals if g.strip()]
+
+    def set_recent_mistake_tags(self, tags: list[str]) -> None:
+        with self._lock:
+            self._recent_mistake_tags = [t.strip() for t in tags if t.strip()]
 
     def set_pregame_plan(self, plan: PreGamePlan) -> None:
         """Attach pre-game tactical briefing so the in-game coach inherits it automatically."""
@@ -684,64 +699,17 @@ class AgyCoachSession:
                 logger.debug("Pre-warm in-game agy session skipped: %s", exc)
 
     def start(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
+        if self._proc.is_alive():
             return
-
-        exe = _resolve_agy_exe(self._cfg)
-
-        cmd = [
-            exe,
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--model",
-            self._cfg.model,
-            "--json-schema",
-            str(self._cfg.schema_path.resolve()),
-            "--disable-slash-commands",
-        ]
-        if self._cfg.dangerously_skip_permissions:
-            cmd.append("--dangerously-skip-permissions")
-
-        logger.info("Starting persistent agy session: %s", " ".join(cmd))
-        self._events_q = queue.Queue()
-        self._stderr_tail.clear()
+        self._proc.start(
+            model=self._cfg.model,
+            schema_path=self._cfg.schema_path,
+        )
         self._turns_in_session = 0
 
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-        self._proc = subprocess.Popen(
-            cmd,
-            cwd=str(self._cwd),
-            env=build_agy_env(self._cfg),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=creationflags,
-        )
-
-        threading.Thread(target=self._read_stdout, daemon=True, name="agy-stdout").start()
-        threading.Thread(target=self._read_stderr, daemon=True, name="agy-stderr").start()
-
     def close(self) -> None:
-        proc = self._proc
-        self._proc = None
-        if proc is None:
-            return
-        try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        self._turns_in_session = 0
+        self._proc.close()
 
     def reset_match(self, keep_pregame_plan: bool = False) -> None:
         with self._lock:
@@ -751,12 +719,7 @@ class AgyCoachSession:
                 self._lineup_profiles = None
             self._last_direction = ""
             # Keep an already pre-warmed idle (0-turn) session alive when entering a match
-            if (
-                keep_pregame_plan
-                and self._proc is not None
-                and self._proc.poll() is None
-                and self._turns_in_session == 0
-            ):
+            if keep_pregame_plan and self._proc.is_alive() and self._turns_in_session == 0:
                 return
             self.close()
 
@@ -813,7 +776,7 @@ class AgyCoachSession:
             self._turns_in_session += 1
 
             if status != "SUCCESS":
-                err = str(result_payload.get("error") or "\n".join(self._stderr_tail[-5:]))
+                err = str(result_payload.get("error") or "\n".join(self._proc.stderr_tail[-5:]))
                 if "auth" in err.lower() or "sign in" in err.lower():
                     raise AgyAuthError("agy CLI 未登录，请先配置代理并在终端运行 `agy` 完成登录。")
                 return CoachDecision(
@@ -881,6 +844,11 @@ class AgyCoachSession:
                 lines.append(
                     f"【本局学习目标（刻意练习焦点）】{'；'.join(self._learning_goals)}"
                 )
+            if self._recent_mistake_tags:
+                lines.append(
+                    f"【近期高频可控失误提醒（来自近10场复盘）】{'；'.join(self._recent_mistake_tags)}"
+                    "（对局中若出现类似高风险局面请重点预警规避）"
+                )
             if self._pregame_plan is not None and self._pregame_plan.role_identity:
                 p = self._pregame_plan
                 plan_lines = [
@@ -928,86 +896,7 @@ class AgyCoachSession:
         return "\n".join(lines)
 
     def _send_turn(self, prompt: str, timeout: float) -> dict[str, Any]:
-        proc = self._proc
-        if proc is None or proc.stdin is None or proc.poll() is not None:
-            raise RuntimeError("agy 进程未启动或已退出。")
-
-        while not self._events_q.empty():
-            try:
-                self._events_q.get_nowait()
-            except queue.Empty:
-                break
-
-        payload = {"event": "user", "message": {"content": prompt}}
-        try:
-            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            proc.stdin.flush()
-        except OSError as exc:
-            self.close()
-            return {"status": "ERROR", "error": f"写入 agy stdin 失败: {exc}"}
-
-        deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                stderr_tail = " | ".join(self._stderr_tail[-5:])
-                if stderr_tail:
-                    logger.warning(
-                        "agy turn timed out after %.1fs; restarting session. stderr: %s",
-                        timeout,
-                        stderr_tail[:500],
-                    )
-                else:
-                    logger.warning("agy turn timed out after %.1fs; restarting session.", timeout)
-                self.close()
-                return {"status": "ERROR", "error": f"agy 响应超时({timeout:.0f}s)"}
-            try:
-                ev = self._events_q.get(timeout=min(0.5, remaining))
-            except queue.Empty:
-                if proc.poll() is not None:
-                    stderr_msg = "\n".join(self._stderr_tail[-8:])
-                    self.close()
-                    return {"status": "ERROR", "error": f"agy 进程意外退出: {stderr_msg}"}
-                continue
-
-            if ev is None:
-                stderr_msg = "\n".join(self._stderr_tail[-8:])
-                self.close()
-                return {"status": "ERROR", "error": f"agy stdout 关闭: {stderr_msg}"}
-
-            if ev.get("event") == "result":
-                result = ev.get("result")
-                if isinstance(result, dict):
-                    return result
-                return {"status": "ERROR", "error": f"非预期 result 结构: {ev}"}
-
-    def _read_stdout(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
-            return
-        try:
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    self._events_q.put(json.loads(line))
-                except json.JSONDecodeError:
-                    logger.debug("Non-JSON stdout from agy: %s", line[:200])
-        finally:
-            self._events_q.put(None)
-
-    def _read_stderr(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stderr is None:
-            return
-        for line in proc.stderr:
-            text = line.rstrip()
-            if text:
-                self._stderr_tail.append(text)
-                if len(self._stderr_tail) > 50:
-                    self._stderr_tail.pop(0)
-                logger.debug("agy stderr: %s", text)
+        return self._proc.send_turn(prompt, timeout=timeout)
 
 
 class AgyVisionSession:
@@ -1083,6 +972,7 @@ class AgyVisionSession:
         trigger_reason: str,
         screen_path: Path,
         *,
+        minimap_path: Path | None = None,
         is_manual: bool = False,
     ) -> VisionAnalysis:
         with self._lock:
@@ -1099,6 +989,7 @@ class AgyVisionSession:
                 snapshot=snapshot,
                 trigger_reason=trigger_reason,
                 screen_path=screen_path,
+                minimap_path=minimap_path,
                 is_manual=is_manual,
             )
 
@@ -1114,6 +1005,7 @@ class AgyVisionSession:
                     snapshot=snapshot,
                     trigger_reason=trigger_reason,
                     screen_path=screen_path,
+                    minimap_path=minimap_path,
                     is_manual=is_manual,
                 )
                 result_payload = self._proc.send_turn(prompt, timeout=self._cfg.vision_timeout_sec)
@@ -1181,6 +1073,7 @@ class AgyVisionSession:
         snapshot: GameSnapshot,
         trigger_reason: str,
         screen_path: Path,
+        minimap_path: Path | None = None,
         is_manual: bool,
     ) -> str:
         compact_json = json.dumps(snapshot.to_compact_dict(), ensure_ascii=False)
@@ -1195,7 +1088,7 @@ class AgyVisionSession:
                 "   - 先核对实时战况 JSON：已阵亡的英雄直接标明“复活中”，绝不猜测其在野区/河道。\n"
                 "   - 仔细观察右下角小地图：哪些敌方头像当前露头、哪些在战争迷雾中消失？结合当前游戏时间、野区刷新/资源倒计时、各路兵线推压深度、蓝红方地形与英雄游走特性，推断消失的敌方打野和中路最可能的位置与未来 1 分钟动向（若二者在小地图可见，说明其露头位置与下一步动向；若辅助等其他关键位也消失游走，可简短顺带）。\n"
                 "   - 推理使用“大概率/可能/疑似”等克制措辞，严禁把未看到的点位说成确定看见。\n"
-                "3. 【工具调用规则】先调用一次 read_file 读取下方提供的游戏截图路径（使用 medium 分辨率即可兼顾速度与小地图清晰度），看图后立刻输出精炼 JSON，不要多余推理。\n"
+                "3. 【工具调用规则】先用 read_file 查看下方提供的截图路径（若附带高清小地图局部裁切路径，请优先读小地图识别敌方头像与兵线，再结合全屏截图 medium 分辨率看主画面），看图后立刻输出精炼 JSON，不要多余推理。\n"
                 "4. 【字数控制】next_minute_action <= 34字；missing_prediction <= 46字（主次分明：打野、中路优先）；reason <= 36字；next_objective <= 10字。\n"
                 "5. 若敌方打野/中路动向与上次无明显变化且1分钟后节奏平稳（非手动触发），可设 should_notify=false；若存在 Gank/抓边/蹲草风险或关键资源提前布局窗口，设 should_notify=true 且 urgency='high'。"
             )
@@ -1221,9 +1114,14 @@ class AgyVisionSession:
         if enemy_targets:
             lines.append(f"【重点追踪目标】{enemy_targets}")
         lines.append(f"【触发原因】{trigger_reason}")
+        if minimap_path is not None:
+            lines.append(
+                f"【高清小地图局部裁切路径】{minimap_path.resolve()} "
+                "（请优先用 read_file 清晰辨认小地图敌方头像露头位置、视野与兵线深度）"
+            )
         lines.append(
             f"【全屏游戏截图路径】{screen_path.resolve()} "
-            "（请先用 read_file(medium分辨率) 查看主画面兵线/状态与右下角小地图，再立刻输出 JSON）"
+            "（结合 read_file(medium分辨率) 查看主画面兵线/血蓝/技能状态，再立刻输出 JSON）"
         )
         lines.append(f"【实时战况JSON】{compact_json}")
         return "\n".join(lines)

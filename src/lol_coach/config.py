@@ -378,6 +378,7 @@ def save_config_updates(cfg: AppConfig, updates: dict[str, Any]) -> AppConfig:
     capture_updates: dict[str, Any] = {}
     archive_updates: dict[str, Any] = {}
     mindset_updates: dict[str, Any] = {}
+    overlay_updates: dict[str, Any] = {}
 
     if "model" in updates:
         model = str(updates["model"]).strip()
@@ -422,6 +423,12 @@ def save_config_updates(cfg: AppConfig, updates: dict[str, Any]) -> AppConfig:
     if "pre_death_buffer_enabled" in updates:
         mindset_updates["pre_death_buffer_enabled"] = bool(updates["pre_death_buffer_enabled"])
 
+    if "pregame_x" in updates and updates["pregame_x"] is not None:
+        overlay_updates["pregame_x"] = int(updates["pregame_x"])
+
+    if "pregame_y" in updates and updates["pregame_y"] is not None:
+        overlay_updates["pregame_y"] = int(updates["pregame_y"])
+
     section_updates: dict[str, dict[str, Any]] = {}
     if agy_updates:
         section_updates["agy"] = agy_updates
@@ -431,6 +438,8 @@ def save_config_updates(cfg: AppConfig, updates: dict[str, Any]) -> AppConfig:
         section_updates["archive"] = archive_updates
     if mindset_updates:
         section_updates["mindset"] = mindset_updates
+    if overlay_updates:
+        section_updates["overlay"] = overlay_updates
 
     target_path = cfg.config_path or (cfg.root_dir / "config" / "settings.toml")
     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -449,5 +458,7 @@ def save_config_updates(cfg: AppConfig, updates: dict[str, Any]) -> AppConfig:
         setattr(cfg.archive, k, v)
     for k, v in mindset_updates.items():
         setattr(cfg.mindset, k, v)
+    for k, v in overlay_updates.items():
+        setattr(cfg.overlay, k, v)
 
     return cfg

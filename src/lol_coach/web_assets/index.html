@@ -231,6 +231,12 @@
           <div class="form-hint">选「跟随局中模型」时复用上方模型；也可单独指定更高档模型做局前规划。</div>
         </div>
 
+        <div class="form-field">
+          <label for="cfg-vision-model">异步小地图视野分析模型（`vision_model`）</label>
+          <select id="cfg-vision-model" class="form-select"></select>
+          <div class="form-hint">用于后台异步读图+高清小地图裁切，预测消失敌方打野/中路与 1 分钟后节奏。</div>
+        </div>
+
         <div class="form-grid-2">
           <div class="form-field">
             <label for="cfg-http-proxy">HTTP 代理（`http_proxy`）</label>
@@ -243,6 +249,10 @@
         </div>
 
         <div class="form-checks">
+          <label class="check-row">
+            <input id="cfg-vision-enabled" type="checkbox" />
+            <span>开启后台异步视觉分析（读全屏 + 高清小地图裁切，预测敌方打野/中路去向）</span>
+          </label>
           <label class="check-row">
             <input id="cfg-lol-foreground" type="checkbox" />
             <span>仅在英雄联盟窗口处于前台时截图（切屏不截桌面）</span>

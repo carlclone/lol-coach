@@ -195,6 +195,12 @@ class CoachProcessController:
             return {"ok": True}
         return {"ok": False, "error": "实时教练未在运行中"}
 
+    def reload_learning_goals(self) -> bool:
+        if self._send_command("reload_goals"):
+            self._append_log("已实时热更新学习目标到运行中的教练与游戏内浮窗", level="system")
+            return True
+        return False
+
     def stop(self, timeout_sec: float = 5.0) -> dict[str, Any]:
         with self._lock:
             proc = self._proc
@@ -458,6 +464,8 @@ class CoachWebApp:
             "config": {
                 "model": self.cfg.agy.model,
                 "opening_model": self.cfg.agy.opening_model,
+                "vision_enabled": self.cfg.agy.vision_enabled,
+                "vision_model": self.cfg.agy.vision_model,
                 "http_proxy": self.cfg.agy.http_proxy,
                 "hotkey": self.cfg.trigger.hotkey.upper(),
                 "plan_hotkey": self.cfg.trigger.plan_hotkey.upper(),
@@ -482,7 +490,7 @@ class CoachWebApp:
     def build_config_payload(self, force_refresh_models: bool = False) -> dict[str, Any]:
         models = self.get_available_models(force_refresh=force_refresh_models)
         known_ids = {m["id"] for m in models}
-        for current_id in (self.cfg.agy.model, self.cfg.agy.opening_model):
+        for current_id in (self.cfg.agy.model, self.cfg.agy.opening_model, self.cfg.agy.vision_model):
             if current_id and current_id not in known_ids:
                 models.insert(0, {"id": current_id, "label": f"{current_id} (当前配置)"})
                 known_ids.add(current_id)
@@ -491,6 +499,8 @@ class CoachWebApp:
             "config": {
                 "model": self.cfg.agy.model,
                 "opening_model": self.cfg.agy.opening_model,
+                "vision_enabled": self.cfg.agy.vision_enabled,
+                "vision_model": self.cfg.agy.vision_model,
                 "http_proxy": self.cfg.agy.http_proxy,
                 "https_proxy": self.cfg.agy.https_proxy,
                 "only_when_lol_foreground": self.cfg.capture.only_when_lol_foreground,
@@ -513,6 +523,8 @@ class CoachWebApp:
             for k in (
                 "model",
                 "opening_model",
+                "vision_enabled",
+                "vision_model",
                 "http_proxy",
                 "https_proxy",
                 "only_when_lol_foreground",
@@ -530,10 +542,13 @@ class CoachWebApp:
             self.controller.stop()
             start_res = self.controller.start()
             restarted = bool(start_res.get("ok"))
+        elif was_running and "learning_goals" in updates:
+            self.controller.reload_learning_goals()
         result = self.build_config_payload()
         result["ok"] = True
         result["restarted"] = restarted
-        result["restart_required"] = was_running and not restarted
+        non_hot_keys = set(updates.keys()) - {"learning_goals"}
+        result["restart_required"] = was_running and not restarted and bool(non_hot_keys)
         return result
 
     def build_matches_payload(self) -> dict[str, Any]:
@@ -566,10 +581,13 @@ class CoachWebApp:
 
     def update_learning_goals(self, goals: list[str] | str) -> dict[str, Any]:
         save_config_updates(self.cfg, {"learning_goals": goals})
+        was_running = bool(self.controller.status().get("running"))
+        hot_reloaded = self.controller.reload_learning_goals() if was_running else False
         return {
             "ok": True,
             "learning_goals": list(self.cfg.mindset.learning_goals),
-            "restart_required": bool(self.controller.status().get("running")),
+            "hot_reloaded": hot_reloaded,
+            "restart_required": was_running and not hot_reloaded,
         }
 
     def submit_match_review(self, match_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -584,6 +602,8 @@ class CoachWebApp:
                 new_goals = [takeaway, *existing][:2]
                 save_config_updates(self.cfg, {"learning_goals": new_goals})
                 goals_updated = True
+                if self.controller.status().get("running"):
+                    self.controller.reload_learning_goals()
         return {
             "ok": True,
             "match": detail,

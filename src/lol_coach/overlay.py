@@ -5,8 +5,9 @@ from dataclasses import dataclass
 import logging
 import queue
 import sys
+import time
 import tkinter as tk
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from lol_coach.agy_bridge import ChampPickAdvice, CoachDecision, PreGamePlan, VisionAnalysis
 from lol_coach.config import OverlayConfig
@@ -62,6 +63,7 @@ class _OverlayCommand:
         "pregame_plan",
         "toggle_history",
         "clear_history",
+        "set_goals",
         "hide",
         "stop",
     ]
@@ -69,6 +71,7 @@ class _OverlayCommand:
     vision: VisionAnalysis | None = None
     champ_picks: ChampPickAdvice | None = None
     pregame_plan: PreGamePlan | None = None
+    learning_goals: list[str] | None = None
     champion: str = ""
     game_time: str = ""
     status_text: str = ""
@@ -111,13 +114,17 @@ class ClickThroughOverlay:
         cfg: OverlayConfig,
         plan_hotkey: str = "f7",
         learning_goals: list[str] | None = None,
+        on_pregame_position_change: Callable[[int, int], None] | None = None,
     ) -> None:
         self._cfg = cfg
         self._plan_hotkey = plan_hotkey.strip().upper()
         self._learning_goals: list[str] = [g.strip() for g in (learning_goals or []) if g.strip()]
+        self._on_pregame_position_change = on_pregame_position_change
         self._cmd_q: queue.Queue[_OverlayCommand] = queue.Queue()
         self._root: tk.Tk | None = None
         self._hide_after_id: str | None = None
+        self._deferred_vision_after_id: str | None = None
+        self._last_high_macro_ts: float = 0.0
         self._accent_bar: tk.Frame | None = None
         self._top_row: tk.Frame | None = None
         self._bottom_row: tk.Frame | None = None
@@ -205,6 +212,15 @@ class ClickThroughOverlay:
     def clear_pregame_plan(self) -> None:
         """Alias for clear_match_history()."""
         self.clear_match_history()
+
+    def set_learning_goals(self, goals: list[str]) -> None:
+        """Hot-reload active learning goals without restarting the overlay."""
+        self._cmd_q.put(
+            _OverlayCommand(
+                kind="set_goals",
+                learning_goals=[g.strip() for g in goals if g.strip()],
+            )
+        )
 
     def show_status(self, text: str, duration_sec: float = 4.0) -> None:
         self._cmd_q.put(
@@ -480,8 +496,15 @@ class ClickThroughOverlay:
         )
 
     def _on_drag_end(self, _event: tk.Event[Any]) -> None:
+        moved = self._drag_moved
         self._drag_origin_pointer = None
         self._drag_origin_win = None
+        self._drag_moved = False
+        if moved and self._on_pregame_position_change is not None:
+            try:
+                self._on_pregame_position_change(self._pregame_x, self._pregame_y)
+            except Exception as exc:
+                logger.debug("Failed to persist pregame overlay position: %s", exc)
 
     def _on_header_double_click(self, _event: tk.Event[Any]) -> str | None:
         if not self._is_pregame_view():
@@ -666,6 +689,7 @@ class ClickThroughOverlay:
 
     def _hide_main_window(self) -> None:
         self._cancel_hide_timer()
+        self._cancel_deferred_vision()
         self._is_visible = False
         self._current_view = "none"
         self._pregame_collapsed = False
@@ -732,11 +756,14 @@ class ClickThroughOverlay:
             while True:
                 cmd = self._cmd_q.get_nowait()
                 if cmd.kind == "stop":
+                    self._cancel_deferred_vision()
                     root.quit()
                     return
                 if cmd.kind == "hide":
                     self._hide_main_window()
                 elif cmd.kind == "clear_history":
+                    self._cancel_deferred_vision()
+                    self._last_high_macro_ts = 0.0
                     self._saved_plan = None
                     self._saved_plan_champion = ""
                     self._decision_history.clear()
@@ -744,19 +771,30 @@ class ClickThroughOverlay:
                         self._hide_main_window()
                     else:
                         self._refresh_plan_button_style()
+                elif cmd.kind == "set_goals":
+                    self._learning_goals = list(cmd.learning_goals or [])
+                    if self._is_visible and self._current_view == "history_panel":
+                        self._render_history_panel(duration_sec=self._cfg.plan_toggle_display_seconds)
                 elif cmd.kind == "toggle_history":
+                    self._cancel_deferred_vision()
                     self._toggle_history_panel()
                 elif cmd.kind == "status":
+                    self._cancel_deferred_vision()
                     self._render_status(cmd.status_text, cmd.duration_sec)
                 elif cmd.kind == "decision" and cmd.decision is not None:
+                    self._cancel_deferred_vision()
+                    if cmd.decision.urgency == "high":
+                        self._last_high_macro_ts = time.monotonic()
                     self._record_decision(cmd.decision, cmd.game_time)
                     self._render_decision(cmd.decision, cmd.game_time, cmd.duration_sec)
                 elif cmd.kind == "vision" and cmd.vision is not None:
                     self._record_vision(cmd.vision, cmd.game_time)
-                    self._render_vision(cmd.vision, cmd.game_time, cmd.duration_sec)
+                    self._schedule_or_render_vision(cmd.vision, cmd.game_time, cmd.duration_sec)
                 elif cmd.kind == "champ_picks" and cmd.champ_picks is not None:
+                    self._cancel_deferred_vision()
                     self._render_champ_picks(cmd.champ_picks, cmd.duration_sec)
                 elif cmd.kind == "pregame_plan" and cmd.pregame_plan is not None:
+                    self._cancel_deferred_vision()
                     self._saved_plan = cmd.pregame_plan
                     self._saved_plan_champion = cmd.champion
                     self._render_pregame_plan(cmd.pregame_plan, cmd.champion, cmd.duration_sec)
@@ -1214,6 +1252,42 @@ class ClickThroughOverlay:
         self._cancel_hide_timer()
         if duration_sec > 0:
             self._hide_after_id = root.after(int(duration_sec * 1000), self._hide_main_window)
+
+    def _schedule_or_render_vision(
+        self,
+        vision: VisionAnalysis,
+        game_time: str,
+        duration_sec: float,
+    ) -> None:
+        """Avoid clobbering a freshly shown high-urgency macro decision with non-high vision."""
+        self._cancel_deferred_vision()
+        protect_window = 7.0
+        elapsed = time.monotonic() - self._last_high_macro_ts
+        if (
+            self._root is not None
+            and self._is_visible
+            and self._current_view == "decision"
+            and vision.urgency != "high"
+            and elapsed < protect_window
+        ):
+            self._refresh_plan_button_style()
+            delay_ms = max(200, int((protect_window - elapsed) * 1000) + 100)
+
+            def _run_deferred() -> None:
+                self._deferred_vision_after_id = None
+                self._render_vision(vision, game_time, duration_sec)
+
+            self._deferred_vision_after_id = self._root.after(delay_ms, _run_deferred)
+            return
+        self._render_vision(vision, game_time, duration_sec)
+
+    def _cancel_deferred_vision(self) -> None:
+        if self._root is not None and self._deferred_vision_after_id is not None:
+            try:
+                self._root.after_cancel(self._deferred_vision_after_id)
+            except tk.TclError:
+                pass
+            self._deferred_vision_after_id = None
 
     def _cancel_hide_timer(self) -> None:
         if self._root is not None and self._hide_after_id is not None:

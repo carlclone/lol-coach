@@ -1449,8 +1449,10 @@
         const models = data.available_models || [];
         populateModelSelect($("cfg-model"), models, cfg.model, false);
         populateModelSelect($("cfg-opening-model"), models, cfg.opening_model, true);
+        populateModelSelect($("cfg-vision-model"), models, cfg.vision_model, true);
         $("cfg-http-proxy").value = cfg.http_proxy || "";
         $("cfg-https-proxy").value = cfg.https_proxy || "";
+        $("cfg-vision-enabled").checked = cfg.vision_enabled !== false;
         $("cfg-lol-foreground").checked = Boolean(cfg.only_when_lol_foreground);
         $("cfg-archive-enabled").checked = Boolean(cfg.archive_enabled);
         $("cfg-archive-frames").checked = Boolean(cfg.archive_frames);
@@ -1479,6 +1481,8 @@
         const payload = {
           model: $("cfg-model").value,
           opening_model: $("cfg-opening-model").value,
+          vision_model: $("cfg-vision-model").value,
+          vision_enabled: $("cfg-vision-enabled").checked,
           http_proxy: $("cfg-http-proxy").value.trim(),
           https_proxy: $("cfg-https-proxy").value.trim(),
           only_when_lol_foreground: $("cfg-lol-foreground").checked,
@@ -1549,9 +1553,11 @@
         $("mindset-goals-editor").classList.add("hidden");
         $("mindset-goals-display").classList.remove("hidden");
         showToast(
-          res.restart_required
-            ? "学习目标已保存，重启实时教练后同步到游戏内浮窗"
-            : "学习目标已保存，下局自动注入局前与局中教练"
+          res.hot_reloaded
+            ? "学习目标已实时热更新到运行中的教练与游戏内浮窗"
+            : res.restart_required
+              ? "学习目标已保存，重启实时教练后同步到游戏内浮窗"
+              : "学习目标已保存，下局自动注入局前与局中教练"
         );
       } catch (err) {
         showToast(err.message, "err");

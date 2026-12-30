@@ -22,14 +22,14 @@ from lol_coach.agy_bridge import (
     PreGamePlan,
     VisionAnalysis,
 )
-from lol_coach.archive import MatchArchiveManager
+from lol_coach.archive import MatchArchiveManager, compute_review_stats, list_archived_matches
 from lol_coach.collector import (
     GameSnapshot,
     LiveClientCollector,
     format_game_time,
     parse_all_game_data,
 )
-from lol_coach.config import AppConfig, load_config
+from lol_coach.config import AppConfig, load_config, save_config_updates
 from lol_coach.lcu_client import (
     ChampSelectSnapshot,
     ChampionStat,
@@ -41,7 +41,7 @@ from lol_coach.lcu_client import (
 from lol_coach.logging_utils import setup_logging
 from lol_coach.matchup_stats import MatchupStatsProvider
 from lol_coach.overlay import ClickThroughOverlay
-from lol_coach.trigger import EventTrigger
+from lol_coach.trigger import EventTrigger, TriggerDecision
 from lol_coach.vision import (
     ScreenCapturer,
     capture_screen_preview,
@@ -247,12 +247,64 @@ class LiveCoachRunner:
         self._pick_lock = threading.Lock()
         self._pick_in_flight = False
         self._pending_pick: tuple[ChampSelectSnapshot, bool] | None = None
+        self._plan_gen = 0
+        self._plan_lock = threading.Lock()
+        self._plan_in_flight = False
+        self._macro_gen = 0
+        self._macro_lock = threading.Lock()
+        self._macro_in_flight = False
+        self._pending_macro: tuple[GameSnapshot, TriggerDecision, Path | None, Path | None, float | None] | None = None
         self._vision_gen = 0
         self._vision_lock = threading.Lock()
         self._vision_in_flight = False
         self._pending_vision: tuple[GameSnapshot, str, Path, bool] | None = None
+        self._snap_lock = threading.Lock()
+        self._latest_snap: GameSnapshot | None = None
         self._in_game_lineup_profiles: dict[str, list[str]] | None = None
         self._last_live_champion: str = ""
+        self._refresh_recent_mistake_tags()
+
+    def _set_latest_snap(self, snap: GameSnapshot | None) -> None:
+        with self._snap_lock:
+            self._latest_snap = snap
+
+    def _get_latest_snap(self) -> GameSnapshot | None:
+        with self._snap_lock:
+            return self._latest_snap
+
+    def _refresh_recent_mistake_tags(self) -> None:
+        """Summarize recurring death-cause tags from recent archived matches and feed to coach."""
+        try:
+            matches = list_archived_matches(self._cfg.archive.matches_dir, limit=10)
+            stats = compute_review_stats(matches)
+            top_tags = stats.get("top_death_tags") or []
+            formatted = [
+                f"{item['tag']}({item['count']}次)"
+                for item in top_tags[:3]
+                if isinstance(item, dict) and item.get("tag") and int(item.get("count", 0)) >= 2
+            ]
+            if not formatted:
+                formatted = [
+                    f"{item['tag']}({item['count']}次)"
+                    for item in top_tags[:2]
+                    if isinstance(item, dict) and item.get("tag") and int(item.get("count", 0)) >= 1
+                ]
+            self._pregame_advisor.set_recent_mistake_tags(formatted)
+            self._session.set_recent_mistake_tags(formatted)
+            if formatted:
+                logger.info("Loaded recent recurring mistake tags: %s", "、".join(formatted))
+        except Exception as exc:
+            logger.debug("Skipping recent mistake tag summary: %s", exc)
+
+    def reload_learning_goals(self, goals: list[str]) -> None:
+        """Hot-reload learning goals across pre-game, in-game, archive, and overlay."""
+        cleaned = [g.strip() for g in goals if g.strip()][:2]
+        self._cfg.mindset.learning_goals = list(cleaned)
+        self._pregame_advisor.set_learning_goals(cleaned)
+        self._session.set_learning_goals(cleaned)
+        self._archive.set_learning_goals(cleaned)
+        self._overlay.set_learning_goals(cleaned)
+        logger.info("Hot-reloaded learning goals: %s", cleaned)
 
     def start_background(self) -> threading.Thread:
         self._start_hotkey_listener()
@@ -273,6 +325,8 @@ class LiveCoachRunner:
                 self._hotkey_listener.stop()
             except Exception:
                 pass
+        self._cancel_pending_plan()
+        self._cancel_pending_macro()
         self._cancel_pending_vision()
         self._archive.finish_match(end_reason="interrupted")
         self._pregame_advisor.close()
@@ -283,10 +337,28 @@ class LiveCoachRunner:
         self._lcu.close()
         self._overlay.stop()
 
+    def _cancel_pending_plan(self) -> None:
+        with self._plan_lock:
+            self._plan_gen += 1
+
+    def _cancel_pending_macro(self) -> None:
+        with self._macro_lock:
+            self._macro_gen += 1
+            old_pending = self._pending_macro
+            self._pending_macro = None
+        if old_pending is not None:
+            _, _, old_screen, old_pre_death, _ = old_pending
+            self._capturer.unpin_frame(old_screen)
+            self._capturer.unpin_frame(old_pre_death)
+
     def _cancel_pending_vision(self) -> None:
         with self._vision_lock:
             self._vision_gen += 1
+            old_pending = self._pending_vision
             self._pending_vision = None
+        if old_pending is not None:
+            _, _, old_screen, _ = old_pending
+            self._capturer.unpin_frame(old_screen)
 
     def _dispatch_vision_analysis(
         self,
@@ -298,10 +370,16 @@ class LiveCoachRunner:
     ) -> None:
         if not self._cfg.agy.vision_enabled or not screen_path.exists():
             return
+        self._capturer.pin_frame(screen_path)
+        old_screen: Path | None = None
         with self._vision_lock:
             gen = self._vision_gen
             if self._vision_in_flight:
+                if self._pending_vision is not None:
+                    old_screen = self._pending_vision[2]
                 self._pending_vision = (snapshot, trigger_reason, screen_path, is_manual)
+                if old_screen is not None and old_screen != screen_path:
+                    self._capturer.unpin_frame(old_screen)
                 return
             self._vision_in_flight = True
 
@@ -327,78 +405,86 @@ class LiveCoachRunner:
         cur_gen = gen
         try:
             while not self._stop_event.is_set():
-                if cur_screen.exists():
-                    game_time_str = format_game_time(cur_snap.game_time)
-                    try:
-                        vision = self._vision_session.analyze(
-                            snapshot=cur_snap,
-                            trigger_reason=cur_reason,
-                            screen_path=cur_screen,
-                            is_manual=cur_manual,
-                        )
-                    except AgyAuthError as exc:
-                        logger.error("Async vision auth error: %s", exc)
-                        break
-                    except Exception as exc:
-                        logger.exception("Async vision analysis failed: %s", exc)
-                        vision = None
-
-                    with self._vision_lock:
-                        gen_stale = cur_gen != self._vision_gen or not self._in_game
-
-                    if not gen_stale and vision is not None:
-                        stale_reason = ""
-                        if not vision.raw_error and vision.should_notify and (
-                            vision.next_minute_action or vision.missing_prediction
-                        ):
-                            latest_snap = self._collector.fetch()
-                            stale_reason = _check_vision_staleness(
-                                latest_snap,
-                                vision,
+                minimap_path: Path | None = None
+                try:
+                    if cur_screen.exists():
+                        minimap_path = self._capturer.save_minimap_crop(cur_screen)
+                        self._capturer.pin_frame(minimap_path)
+                        game_time_str = format_game_time(cur_snap.game_time)
+                        try:
+                            vision = self._vision_session.analyze(
+                                snapshot=cur_snap,
+                                trigger_reason=cur_reason,
+                                screen_path=cur_screen,
+                                minimap_path=minimap_path,
                                 is_manual=cur_manual,
-                                max_stale_sec=self._cfg.agy.vision_max_stale_sec,
                             )
-                            if stale_reason:
-                                logger.info(
-                                    "[%s] Suppressed stale vision analysis (%s, %.1fs): %s",
-                                    game_time_str,
-                                    stale_reason,
-                                    vision.duration_sec,
-                                    vision.next_minute_action,
-                                )
-                                vision.should_notify = False
+                        except AgyAuthError as exc:
+                            logger.error("Async vision auth error: %s", exc)
+                            break
+                        except Exception as exc:
+                            logger.exception("Async vision analysis failed: %s", exc)
+                            vision = None
 
-                        self._archive.record_vision_analysis(
-                            snapshot=cur_snap,
-                            trigger_reason=cur_reason,
-                            vision=vision,
-                            screen_path=cur_screen,
-                            is_manual=cur_manual,
-                            stale_reason=stale_reason,
-                        )
+                        with self._vision_lock:
+                            gen_stale = cur_gen != self._vision_gen or not self._in_game
 
-                        if vision.raw_error:
-                            logger.warning("Async vision returned error: %s", vision.raw_error)
-                        else:
-                            logger.info(
-                                "[%s] Vision (notify=%s, urgency=%s, %.1fs): [%s] 1分钟后: %s | 敌方去向: %s | %s",
-                                game_time_str,
-                                vision.should_notify,
-                                vision.urgency,
-                                vision.duration_sec,
-                                vision.next_objective or "视野预判",
-                                vision.next_minute_action,
-                                vision.missing_prediction,
-                                vision.reason,
-                            )
-                            if vision.should_notify and (
+                        if not gen_stale and vision is not None:
+                            stale_reason = ""
+                            if not vision.raw_error and vision.should_notify and (
                                 vision.next_minute_action or vision.missing_prediction
                             ):
-                                self._vision_session.mark_notified(
+                                latest_snap = self._get_latest_snap()
+                                stale_reason = _check_vision_staleness(
+                                    latest_snap,
+                                    vision,
+                                    is_manual=cur_manual,
+                                    max_stale_sec=self._cfg.agy.vision_max_stale_sec,
+                                )
+                                if stale_reason:
+                                    logger.info(
+                                        "[%s] Suppressed stale vision analysis (%s, %.1fs): %s",
+                                        game_time_str,
+                                        stale_reason,
+                                        vision.duration_sec,
+                                        vision.next_minute_action,
+                                    )
+                                    vision.should_notify = False
+
+                            self._archive.record_vision_analysis(
+                                snapshot=cur_snap,
+                                trigger_reason=cur_reason,
+                                vision=vision,
+                                screen_path=cur_screen,
+                                is_manual=cur_manual,
+                                stale_reason=stale_reason,
+                            )
+
+                            if vision.raw_error:
+                                logger.warning("Async vision returned error: %s", vision.raw_error)
+                            else:
+                                logger.info(
+                                    "[%s] Vision (notify=%s, urgency=%s, %.1fs): [%s] 1分钟后: %s | 敌方去向: %s | %s",
+                                    game_time_str,
+                                    vision.should_notify,
+                                    vision.urgency,
+                                    vision.duration_sec,
+                                    vision.next_objective or "视野预判",
                                     vision.next_minute_action,
                                     vision.missing_prediction,
+                                    vision.reason,
                                 )
-                                self._overlay.show_vision_analysis(vision, game_time_str)
+                                if vision.should_notify and (
+                                    vision.next_minute_action or vision.missing_prediction
+                                ):
+                                    self._vision_session.mark_notified(
+                                        vision.next_minute_action,
+                                        vision.missing_prediction,
+                                    )
+                                    self._overlay.show_vision_analysis(vision, game_time_str)
+                finally:
+                    self._capturer.unpin_frame(cur_screen)
+                    self._capturer.unpin_frame(minimap_path)
 
                 with self._vision_lock:
                     pending = self._pending_vision
@@ -409,11 +495,275 @@ class LiveCoachRunner:
                         or not self._in_game
                         or self._stop_event.is_set()
                     ):
+                        if pending is not None:
+                            self._capturer.unpin_frame(pending[2])
                         break
                     cur_snap, cur_reason, cur_screen, cur_manual = pending
         finally:
             with self._vision_lock:
                 self._vision_in_flight = False
+
+    def _dispatch_pregame_plan(self, draft: ChampSelectSnapshot, manual_now: bool) -> None:
+        with self._plan_lock:
+            if self._plan_in_flight and not manual_now:
+                return
+            self._plan_gen += 1
+            gen = self._plan_gen
+            self._plan_in_flight = True
+
+        threading.Thread(
+            target=self._run_pregame_plan_worker,
+            args=(draft, manual_now, gen),
+            daemon=True,
+            name="bp-plan-worker",
+        ).start()
+
+    def _run_pregame_plan_worker(
+        self,
+        draft: ChampSelectSnapshot,
+        manual_now: bool,
+        gen: int,
+    ) -> None:
+        try:
+            try:
+                plan = self._pregame_advisor.generate_plan_from_draft(draft)
+            except AgyAuthError as exc:
+                logger.error("%s", exc)
+                self._overlay.show_status(str(exc), duration_sec=10.0)
+                return
+            except Exception as exc:
+                logger.exception("Pre-game tactical plan failed: %s", exc)
+                return
+
+            with self._plan_lock:
+                stale = gen != self._plan_gen or self._stop_event.is_set()
+            if stale:
+                return
+
+            if plan.raw_error:
+                logger.warning("Pre-game plan error: %s", plan.raw_error)
+                if manual_now:
+                    self._overlay.show_status("局前战术生成失败，可按 F8 重试", duration_sec=5.0)
+                return
+
+            _log_pregame_plan(plan, draft.my_champion)
+            self._archive.record_pregame_plan(
+                plan,
+                source="champ_select",
+                champion=draft.my_champion,
+                draft=draft,
+            )
+            self._session.set_pregame_plan(plan)
+            self._vision_session.set_pregame_plan(plan)
+            self._overlay.show_pregame_plan(plan, champion=draft.my_champion)
+            threading.Thread(
+                target=self._session.warm_session,
+                daemon=True,
+                name="ingame-warm",
+            ).start()
+            if self._cfg.agy.vision_enabled:
+                threading.Thread(
+                    target=self._vision_session.warm_session,
+                    daemon=True,
+                    name="vision-warm",
+                ).start()
+        finally:
+            with self._plan_lock:
+                if gen == self._plan_gen:
+                    self._plan_in_flight = False
+
+    def _dispatch_macro_analysis(
+        self,
+        *,
+        snapshot: GameSnapshot,
+        trigger: TriggerDecision,
+        screen_path: Path | None,
+        pre_death_path: Path | None,
+        pre_death_ts: float | None,
+    ) -> None:
+        self._capturer.pin_frame(screen_path)
+        self._capturer.pin_frame(pre_death_path)
+        old_pending: tuple[GameSnapshot, TriggerDecision, Path | None, Path | None, float | None] | None = None
+        with self._macro_lock:
+            gen = self._macro_gen
+            if self._macro_in_flight:
+                old_pending = self._pending_macro
+                self._pending_macro = (snapshot, trigger, screen_path, pre_death_path, pre_death_ts)
+                if old_pending is not None:
+                    _, _, old_screen, old_pre_death, _ = old_pending
+                    if old_screen is not None and old_screen != screen_path:
+                        self._capturer.unpin_frame(old_screen)
+                    if old_pre_death is not None and old_pre_death != pre_death_path:
+                        self._capturer.unpin_frame(old_pre_death)
+                return
+            self._macro_in_flight = True
+
+        threading.Thread(
+            target=self._run_macro_worker,
+            args=(snapshot, trigger, screen_path, pre_death_path, pre_death_ts, gen),
+            daemon=True,
+            name="macro-worker",
+        ).start()
+
+    def _run_macro_worker(
+        self,
+        snapshot: GameSnapshot,
+        trigger: TriggerDecision,
+        screen_path: Path | None,
+        pre_death_path: Path | None,
+        pre_death_ts: float | None,
+        gen: int,
+    ) -> None:
+        cur_snap = snapshot
+        cur_trigger = trigger
+        cur_screen = screen_path
+        cur_pre_death = pre_death_path
+        cur_pre_death_ts = pre_death_ts
+        cur_gen = gen
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    game_time_str = format_game_time(cur_snap.game_time)
+
+                    # Fallback: if coach launched after Champ Select, generate full tactical briefing once at 0:15
+                    if (
+                        cur_trigger.is_opening
+                        and self._cfg.pregame.fallback_briefing_in_game
+                        and not self._session.has_pregame_plan()
+                    ):
+                        handled_fallback = False
+                        try:
+                            plan = self._pregame_advisor.generate_plan_from_live(
+                                cur_snap,
+                                lineup_profiles=self._in_game_lineup_profiles,
+                            )
+                            with self._macro_lock:
+                                gen_stale = cur_gen != self._macro_gen or not self._in_game
+                            if not gen_stale and not plan.raw_error and plan.role_identity:
+                                _log_pregame_plan(plan, cur_snap.active_champion)
+                                self._archive.record_pregame_plan(
+                                    plan,
+                                    source="live_opening",
+                                    champion=cur_snap.active_champion,
+                                    snapshot=cur_snap,
+                                )
+                                self._session.set_pregame_plan(plan)
+                                self._vision_session.set_pregame_plan(plan)
+                                self._overlay.show_pregame_plan(
+                                    plan,
+                                    champion=cur_snap.active_champion,
+                                    duration_sec=32.0,
+                                )
+                                handled_fallback = True
+                        except AgyAuthError as exc:
+                            logger.error("%s", exc)
+                            self._overlay.show_status(str(exc), duration_sec=10.0)
+                            break
+                        except Exception as exc:
+                            logger.warning("Fallback opening briefing failed: %s", exc)
+
+                        if handled_fallback:
+                            continue
+
+                    try:
+                        coach_decision = self._session.analyze(
+                            snapshot=cur_snap,
+                            trigger_reason=cur_trigger.reason,
+                            screen_path=cur_screen,
+                            is_opening=cur_trigger.is_opening,
+                            is_manual=cur_trigger.is_manual,
+                            is_death=cur_trigger.is_death,
+                        )
+                    except AgyAuthError as exc:
+                        logger.error("%s", exc)
+                        self._overlay.show_status(str(exc), duration_sec=10.0)
+                        break
+                    except Exception as exc:
+                        logger.exception("Failed during agy analysis: %s", exc)
+                        coach_decision = None
+
+                    with self._macro_lock:
+                        gen_stale = cur_gen != self._macro_gen or not self._in_game
+
+                    if not gen_stale and coach_decision is not None:
+                        stale_reason = ""
+                        if (
+                            not coach_decision.raw_error
+                            and coach_decision.should_notify
+                            and coach_decision.direction
+                        ):
+                            latest_snap = self._get_latest_snap()
+                            stale_reason = _check_decision_staleness(
+                                cur_snap,
+                                latest_snap,
+                                coach_decision,
+                                cur_trigger.reason,
+                                is_manual=cur_trigger.is_manual,
+                                max_auto_latency_sec=self._cfg.trigger.max_auto_latency_sec,
+                            )
+                            if stale_reason:
+                                logger.info(
+                                    "[%s] Suppressed stale decision (%s, %.1fs): %s",
+                                    game_time_str,
+                                    stale_reason,
+                                    coach_decision.duration_sec,
+                                    coach_decision.direction,
+                                )
+                                coach_decision.should_notify = False
+
+                        self._archive.record_analysis(
+                            snapshot=cur_snap,
+                            trigger_reason=cur_trigger.reason,
+                            decision=coach_decision,
+                            screen_path=cur_screen,
+                            is_opening=cur_trigger.is_opening,
+                            is_manual=cur_trigger.is_manual,
+                            is_death=cur_trigger.is_death,
+                            pre_death_screen_path=cur_pre_death,
+                            pre_death_game_time_sec=cur_pre_death_ts,
+                            stale_reason=stale_reason,
+                        )
+
+                        if coach_decision.raw_error:
+                            logger.warning("agy returned error: %s", coach_decision.raw_error)
+                            if cur_trigger.is_manual:
+                                self._overlay.show_status("分析超时或出错，请稍后重试", duration_sec=4.0)
+                        else:
+                            logger.info(
+                                "[%s] Decision (notify=%s, urgency=%s, %.1fs): [%s] %s | %s%s",
+                                game_time_str,
+                                coach_decision.should_notify,
+                                coach_decision.urgency,
+                                coach_decision.duration_sec,
+                                coach_decision.next_objective,
+                                coach_decision.direction,
+                                coach_decision.reason,
+                                f" | 制胜:{coach_decision.win_condition}" if coach_decision.win_condition else "",
+                            )
+                            if coach_decision.should_notify and coach_decision.direction:
+                                self._session.mark_notified(coach_decision.direction)
+                                self._overlay.show_decision(coach_decision, game_time_str)
+                finally:
+                    self._capturer.unpin_frame(cur_screen)
+                    self._capturer.unpin_frame(cur_pre_death)
+
+                with self._macro_lock:
+                    pending = self._pending_macro
+                    self._pending_macro = None
+                    if (
+                        pending is None
+                        or cur_gen != self._macro_gen
+                        or not self._in_game
+                        or self._stop_event.is_set()
+                    ):
+                        if pending is not None:
+                            self._capturer.unpin_frame(pending[2])
+                            self._capturer.unpin_frame(pending[3])
+                        break
+                    cur_snap, cur_trigger, cur_screen, cur_pre_death, cur_pre_death_ts = pending
+        finally:
+            with self._macro_lock:
+                self._macro_in_flight = False
 
     def _start_hotkey_listener(self) -> None:
         hotkey_name = self._cfg.trigger.hotkey.strip()
@@ -455,8 +805,6 @@ class LiveCoachRunner:
         self._last_ban_count = 0
         self._ready_check_warmed = False
         self._pick_session_closed_for_stage2 = False
-        self._in_game = False
-        self._missed_polls = 0
 
     def _record_pick_dispatch(self, draft: ChampSelectSnapshot, now: float) -> None:
         self._last_pick_fp = draft.pick_fingerprint()
@@ -561,6 +909,7 @@ class LiveCoachRunner:
                 if self._in_champ_select:
                     self._overlay.hide()
                 self._archive.finish_pregame_only(end_reason=f"phase:{phase}")
+                self._cancel_pending_plan()
                 self._reset_pregame_tracking()
                 self._pregame_advisor.reset_pick_session()
             elif phase == "ReadyCheck":
@@ -644,48 +993,12 @@ class LiveCoachRunner:
                 name="bp-pick-close",
             ).start()
 
-        # Stage 2: Finalized (or locked + manual F8) -> Full Tactical Briefing
+        # Stage 2: Finalized (or locked + manual F8) -> Full Tactical Briefing (async)
         if draft.is_finalized or manual_now:
             final_fp = draft.final_fingerprint()
             if manual_now or final_fp != self._last_plan_fp:
                 self._last_plan_fp = final_fp
-                try:
-                    plan = self._pregame_advisor.generate_plan_from_draft(draft)
-                except AgyAuthError as exc:
-                    logger.error("%s", exc)
-                    self._overlay.show_status(str(exc), duration_sec=10.0)
-                    return
-                except Exception as exc:
-                    logger.exception("Pre-game tactical plan failed: %s", exc)
-                    return
-
-                if plan.raw_error:
-                    logger.warning("Pre-game plan error: %s", plan.raw_error)
-                    if manual_now:
-                        self._overlay.show_status("局前战术生成失败，可按 F8 重试", duration_sec=5.0)
-                    return
-
-                _log_pregame_plan(plan, draft.my_champion)
-                self._archive.record_pregame_plan(
-                    plan,
-                    source="champ_select",
-                    champion=draft.my_champion,
-                    draft=draft,
-                )
-                self._session.set_pregame_plan(plan)
-                self._vision_session.set_pregame_plan(plan)
-                self._overlay.show_pregame_plan(plan, champion=draft.my_champion)
-                threading.Thread(
-                    target=self._session.warm_session,
-                    daemon=True,
-                    name="ingame-warm",
-                ).start()
-                if self._cfg.agy.vision_enabled:
-                    threading.Thread(
-                        target=self._vision_session.warm_session,
-                        daemon=True,
-                        name="vision-warm",
-                    ).start()
+                self._dispatch_pregame_plan(draft, manual_now)
 
     def _run_loop(self) -> None:
         logger.info(
@@ -708,6 +1021,7 @@ class LiveCoachRunner:
                 self._manual_event.clear()
 
             snap = self._collector.fetch()
+            self._set_latest_snap(snap)
             if snap is None:
                 if self._in_game:
                     self._missed_polls += 1
@@ -724,11 +1038,14 @@ class LiveCoachRunner:
                         self._last_plan_fp = ""
                         self._last_live_champion = ""
                         self._in_game_lineup_profiles = None
+                        self._cancel_pending_plan()
+                        self._cancel_pending_macro()
                         self._cancel_pending_vision()
                         self._archive.finish_match(
                             end_reason="client_disconnected",
                             fallback_result=fallback_result,
                         )
+                        self._refresh_recent_mistake_tags()
                         self._trigger.reset()
                         self._capturer.reset()
                         self._session.reset_match(keep_pregame_plan=False)
@@ -757,13 +1074,15 @@ class LiveCoachRunner:
                     self._stop_event.wait(self._cfg.trigger.poll_interval_sec)
                     continue
 
+                self._reset_pregame_tracking()
                 self._in_game = True
                 self._last_live_champion = snap.active_champion
-                self._reset_pregame_tracking()
                 self._pregame_advisor.reset_pick_session()
+                self._refresh_recent_mistake_tags()
                 self._trigger.reset()
                 self._capturer.reset()
                 # Preserve pre-game tactical plan and any pre-warmed 0-turn session before warming!
+                self._cancel_pending_macro()
                 self._cancel_pending_vision()
                 self._session.reset_match(keep_pregame_plan=True)
                 self._vision_session.reset_match(keep_pregame_plan=True)
@@ -821,8 +1140,11 @@ class LiveCoachRunner:
                 self._last_pick_fp = ""
                 self._last_plan_fp = ""
                 self._in_game_lineup_profiles = None
+                self._cancel_pending_plan()
+                self._cancel_pending_macro()
                 self._cancel_pending_vision()
                 self._archive.finish_match(end_reason="game_end", final_snapshot=snap)
+                self._refresh_recent_mistake_tags()
                 self._trigger.reset()
                 self._capturer.reset()
                 self._session.reset_match(keep_pregame_plan=False)
@@ -840,42 +1162,6 @@ class LiveCoachRunner:
                 game_time_str = format_game_time(snap.game_time)
                 logger.info("[%s] Triggered: %s", game_time_str, decision_trigger.reason)
 
-                # Fallback: if coach launched after Champ Select, generate full tactical briefing once at 0:15
-                if (
-                    decision_trigger.is_opening
-                    and self._cfg.pregame.fallback_briefing_in_game
-                    and not self._session.has_pregame_plan()
-                ):
-                    try:
-                        plan = self._pregame_advisor.generate_plan_from_live(
-                            snap,
-                            lineup_profiles=self._in_game_lineup_profiles,
-                        )
-                        if not plan.raw_error and plan.role_identity:
-                            _log_pregame_plan(plan, snap.active_champion)
-                            self._archive.record_pregame_plan(
-                                plan,
-                                source="live_opening",
-                                champion=snap.active_champion,
-                                snapshot=snap,
-                            )
-                            self._session.set_pregame_plan(plan)
-                            self._vision_session.set_pregame_plan(plan)
-                            self._overlay.show_pregame_plan(
-                                plan,
-                                champion=snap.active_champion,
-                                duration_sec=32.0,
-                            )
-                            self._stop_event.wait(self._cfg.trigger.poll_interval_sec)
-                            continue
-                    except AgyAuthError as exc:
-                        logger.error("%s", exc)
-                        self._overlay.show_status(str(exc), duration_sec=10.0)
-                        self._stop_event.wait(10.0)
-                        continue
-                    except Exception as exc:
-                        logger.warning("Fallback opening briefing failed: %s", exc)
-
                 if decision_trigger.is_manual and self._cfg.overlay.show_manual_thinking:
                     self._overlay.show_status("正在分析下一步宏观节奏...", duration_sec=6.0)
 
@@ -888,85 +1174,25 @@ class LiveCoachRunner:
                     game_time_sec=snap.game_time,
                     force=decision_trigger.is_manual,
                 )
-                if screen_path is not None and self._cfg.agy.vision_enabled:
+                is_fallback_opening = (
+                    decision_trigger.is_opening
+                    and self._cfg.pregame.fallback_briefing_in_game
+                    and not self._session.has_pregame_plan()
+                )
+                if screen_path is not None and self._cfg.agy.vision_enabled and not is_fallback_opening:
                     self._dispatch_vision_analysis(
                         snapshot=snap,
                         trigger_reason=decision_trigger.reason,
                         screen_path=screen_path,
                         is_manual=decision_trigger.is_manual,
                     )
-                try:
-                    coach_decision = self._session.analyze(
-                        snapshot=snap,
-                        trigger_reason=decision_trigger.reason,
-                        screen_path=screen_path,
-                        is_opening=decision_trigger.is_opening,
-                        is_manual=decision_trigger.is_manual,
-                        is_death=decision_trigger.is_death,
-                    )
-                except AgyAuthError as exc:
-                    logger.error("%s", exc)
-                    self._overlay.show_status(str(exc), duration_sec=10.0)
-                    self._stop_event.wait(10.0)
-                    continue
-                except Exception as exc:
-                    logger.exception("Failed during agy analysis: %s", exc)
-                    continue
-
-                stale_reason = ""
-                if not coach_decision.raw_error and coach_decision.should_notify and coach_decision.direction:
-                    latest_snap = self._collector.fetch()
-                    stale_reason = _check_decision_staleness(
-                        snap,
-                        latest_snap,
-                        coach_decision,
-                        decision_trigger.reason,
-                        is_manual=decision_trigger.is_manual,
-                        max_auto_latency_sec=self._cfg.trigger.max_auto_latency_sec,
-                    )
-                    if stale_reason:
-                        logger.info(
-                            "[%s] Suppressed stale decision (%s, %.1fs): %s",
-                            game_time_str,
-                            stale_reason,
-                            coach_decision.duration_sec,
-                            coach_decision.direction,
-                        )
-                        coach_decision.should_notify = False
-
-                self._archive.record_analysis(
+                self._dispatch_macro_analysis(
                     snapshot=snap,
-                    trigger_reason=decision_trigger.reason,
-                    decision=coach_decision,
+                    trigger=decision_trigger,
                     screen_path=screen_path,
-                    is_opening=decision_trigger.is_opening,
-                    is_manual=decision_trigger.is_manual,
-                    is_death=decision_trigger.is_death,
-                    pre_death_screen_path=pre_death_path,
-                    pre_death_game_time_sec=pre_death_ts,
-                    stale_reason=stale_reason,
+                    pre_death_path=pre_death_path,
+                    pre_death_ts=pre_death_ts,
                 )
-
-                if coach_decision.raw_error:
-                    logger.warning("agy returned error: %s", coach_decision.raw_error)
-                    if decision_trigger.is_manual:
-                        self._overlay.show_status("分析超时或出错，请稍后重试", duration_sec=4.0)
-                    continue
-
-                logger.info(
-                    "[%s] Decision (notify=%s, urgency=%s, %.1fs): [%s] %s | %s%s",
-                    game_time_str,
-                    coach_decision.should_notify,
-                    coach_decision.urgency,
-                    coach_decision.duration_sec,
-                    coach_decision.next_objective,
-                    coach_decision.direction,
-                    coach_decision.reason,
-                    f" | 制胜:{coach_decision.win_condition}" if coach_decision.win_condition else "",
-                )
-                if coach_decision.should_notify and coach_decision.direction:
-                    self._session.mark_notified(coach_decision.direction)
-                    self._overlay.show_decision(coach_decision, game_time_str)
 
             self._stop_event.wait(self._cfg.trigger.poll_interval_sec)
 
@@ -1260,10 +1486,17 @@ def _sample_mock_raw_game_data() -> dict[str, Any]:
 
 
 def _cmd_run(cfg: AppConfig, watch_stdin: bool = False) -> int:
+    def _save_pregame_pos(x: int, y: int) -> None:
+        try:
+            save_config_updates(cfg, {"pregame_x": x, "pregame_y": y})
+        except Exception as exc:
+            logger.debug("Could not save pregame overlay position (%d, %d): %s", x, y, exc)
+
     overlay = ClickThroughOverlay(
         cfg.overlay,
         plan_hotkey=cfg.trigger.plan_hotkey,
         learning_goals=cfg.mindset.learning_goals,
+        on_pregame_position_change=_save_pregame_pos,
     )
     runner = LiveCoachRunner(cfg, overlay)
 
@@ -1288,6 +1521,13 @@ def _cmd_run(cfg: AppConfig, watch_stdin: bool = False) -> int:
                     elif cmd == "toggle_panel":
                         logger.info("Received toggle panel command from Web UI.")
                         runner.toggle_history_panel()
+                    elif cmd == "reload_goals":
+                        logger.info("Received reload_goals command from Web UI.")
+                        try:
+                            fresh = load_config(cfg.config_path)
+                            runner.reload_learning_goals(fresh.mindset.learning_goals)
+                        except Exception as exc:
+                            logger.warning("Failed to hot-reload learning goals: %s", exc)
             except Exception as exc:
                 logger.debug("stdin watcher ended: %s", exc)
             finally:

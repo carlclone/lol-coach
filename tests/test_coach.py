@@ -2092,8 +2092,9 @@ def test_runner_async_vision_coalesces_latest_frame_and_cancels_on_reset(tmp_pat
     release = threading.Event()
     analyzed_files: list[str] = []
 
-    def fake_analyze(snapshot, trigger_reason, screen_path, *, is_manual=False):
+    def fake_analyze(snapshot, trigger_reason, screen_path, *, minimap_path=None, is_manual=False):
         analyzed_files.append(screen_path.name)
+        assert minimap_path is not None and minimap_path.exists()
         if screen_path.name == "screen_1.jpg":
             started.set()
             release.wait(timeout=3.0)
@@ -2459,6 +2460,359 @@ def test_overlay_pregame_tk_layout_geometry_and_win32_style() -> None:
             assert ov._pregame_collapsed is False
     finally:
         root.destroy()
+
+
+def test_p0_reset_pregame_tracking_preserves_in_game_and_starts_match_once(tmp_path: Path) -> None:
+    cfg = load_config()
+    cfg.archive.enabled = True
+    cfg.archive.matches_dir = tmp_path / "matches"
+    cfg.agy.frames_dir = tmp_path / "frames"
+    cfg.agy.vision_enabled = False
+    cfg.pregame.enabled = False
+    cfg.trigger.poll_interval_sec = 0.01
+
+    ov = ClickThroughOverlay(cfg.overlay, plan_hotkey="f7")
+    runner = LiveCoachRunner(cfg, ov)
+
+    # Direct state-machine assertion: _reset_pregame_tracking must never reset _in_game
+    runner._in_game = True
+    runner._reset_pregame_tracking()
+    assert runner._in_game is True
+
+    # End-to-end loop assertion: 3 consecutive live polls must start_live_match exactly once
+    runner._in_game = False
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+    polls = 0
+
+    def fake_fetch():
+        nonlocal polls
+        polls += 1
+        if polls >= 4:
+            runner._stop_event.set()
+        return snap
+
+    with (
+        patch.object(runner._collector, "fetch", side_effect=fake_fetch),
+        patch.object(runner._archive, "start_live_match", wraps=runner._archive.start_live_match) as m_start,
+        patch.object(runner._session, "warm_session"),
+        patch.object(runner, "_dispatch_macro_analysis"),
+    ):
+        runner._run_loop_inner()
+
+    assert runner._in_game is True
+    assert m_start.call_count == 1
+
+
+def test_trigger_just_died_bypasses_regular_cooldown_and_preserves_is_death() -> None:
+    trig = EventTrigger(TriggerConfig(min_cooldown_sec=25.0))
+    raw_alive = _sample_mock_raw_game_data()
+    raw_alive["gameData"]["gameTime"] = 600.0
+    snap_alive = parse_all_game_data(raw_alive, TriggerConfig())
+    t0 = trig.evaluate(snap_alive)
+    assert t0.should_analyze is True and t0.is_opening is True
+
+    # 5 seconds later (well inside 25s regular cooldown), player dies -> must bypass cooldown!
+    raw_dead = _sample_mock_raw_game_data()
+    raw_dead["gameData"]["gameTime"] = 605.0
+    for p in raw_dead["allPlayers"]:
+        if p["championName"] == "Ahri":
+            p["isDead"] = True
+            p["respawnTimer"] = 20.0
+            p["scores"]["deaths"] = 2
+    snap_dead = parse_all_game_data(raw_dead, TriggerConfig())
+    t_death = trig.evaluate(snap_dead)
+    assert t_death.should_analyze is True
+    assert t_death.is_death is True
+
+    # Simultaneous objective event + death on same tick -> still carries is_death=True
+    trig2 = EventTrigger(TriggerConfig(min_cooldown_sec=25.0))
+    trig2.evaluate(snap_alive)
+    raw_both = _sample_mock_raw_game_data()
+    raw_both["gameData"]["gameTime"] = 635.0
+    for p in raw_both["allPlayers"]:
+        if p["championName"] == "Ahri":
+            p["isDead"] = True
+            p["scores"]["deaths"] = 2
+    raw_both["events"]["Events"].append(
+        {"EventID": 50, "EventName": "BaronKill", "EventTime": 634.0, "KillerName": "JgEnemy"}
+    )
+    snap_both = parse_all_game_data(raw_both, TriggerConfig())
+    t_both = trig2.evaluate(snap_both)
+    assert t_both.should_analyze is True
+    assert t_both.is_death is True
+
+
+def test_vision_frame_pinning_and_hd_minimap_crop(tmp_path: Path) -> None:
+    from lol_coach.config import CaptureConfig, DisplayConfig
+    from lol_coach.vision import ScreenCapturer
+
+    frames_dir = tmp_path / "frames"
+    capturer = ScreenCapturer(
+        DisplayConfig(),
+        CaptureConfig(only_when_lol_foreground=False, max_saved_frames=2),
+        frames_dir,
+    )
+    f1 = generate_mock_screen(frames_dir / "screen_t0100_00001.jpg", width=1680, height=1050)
+    capturer.pin_frame(f1)
+
+    # Create 3 newer frames so f1 falls outside max_saved_frames=2
+    f2 = generate_mock_screen(frames_dir / "screen_t0200_00002.jpg", width=1680, height=1050)
+    f3 = generate_mock_screen(frames_dir / "screen_t0300_00003.jpg", width=1680, height=1050)
+    f4 = generate_mock_screen(frames_dir / "screen_t0400_00004.jpg", width=1680, height=1050)
+    capturer._prune_old_frames()
+    assert f1.exists()  # Pinned frame is protected!
+    assert f4.exists()
+
+    # HD minimap crop
+    minimap = capturer.save_minimap_crop(f1)
+    assert minimap is not None and minimap.exists()
+    assert minimap.name.startswith("minimap_screen_t0100_00001")
+    with Image.open(minimap) as m_img:
+        assert m_img.size[0] == m_img.size[1]
+        assert m_img.size[0] >= 250
+
+    # Vision prompt includes HD minimap crop path
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+    vs = AgyVisionSession(AgyConfig(), cwd=tmp_path)
+    prompt = vs._build_prompt(
+        snapshot=snap,
+        trigger_reason="test",
+        screen_path=f1,
+        minimap_path=minimap,
+        is_manual=False,
+    )
+    assert "高清小地图局部裁切路径" in prompt
+    assert str(minimap.resolve()) in prompt
+
+    # After unpinning, pruning removes f1
+    capturer.unpin_frame(f1)
+    capturer._prune_old_frames()
+    assert not f1.exists()
+    assert f2 is not None and f3 is not None
+
+
+def test_runner_async_macro_and_pregame_plan_workers(tmp_path: Path) -> None:
+    import threading
+    from lol_coach.trigger import TriggerDecision
+
+    cfg = load_config()
+    cfg.archive.enabled = False
+    cfg.agy.vision_enabled = False
+    ov = ClickThroughOverlay(cfg.overlay, plan_hotkey="f7")
+    runner = LiveCoachRunner(cfg, ov)
+    runner._in_game = True
+
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), TriggerConfig())
+    runner._set_latest_snap(snap)
+
+    # 1. Async macro worker uses _latest_snap cache (never calls _collector.fetch) & coalesces latest
+    started = threading.Event()
+    release = threading.Event()
+    seen_reasons: list[str] = []
+
+    def fake_analyze(snapshot, trigger_reason, screen_path, is_opening=False, is_manual=False, is_death=False):
+        seen_reasons.append(trigger_reason)
+        if trigger_reason == "m1":
+            started.set()
+            release.wait(timeout=3.0)
+        return CoachDecision(
+            should_notify=True,
+            urgency="medium",
+            direction="推中线控河道",
+            reason="节奏窗口",
+            next_objective="小龙",
+            duration_sec=1.0,
+        )
+
+    with (
+        patch.object(runner._session, "analyze", side_effect=fake_analyze),
+        patch.object(runner._collector, "fetch", side_effect=AssertionError("worker must not call fetch")),
+        patch.object(runner._overlay, "show_decision") as m_show,
+    ):
+        runner._dispatch_macro_analysis(
+            snapshot=snap,
+            trigger=TriggerDecision(True, "m1"),
+            screen_path=None,
+            pre_death_path=None,
+            pre_death_ts=None,
+        )
+        assert started.wait(timeout=2.0)
+        runner._dispatch_macro_analysis(
+            snapshot=snap,
+            trigger=TriggerDecision(True, "m2"),
+            screen_path=None,
+            pre_death_path=None,
+            pre_death_ts=None,
+        )
+        runner._dispatch_macro_analysis(
+            snapshot=snap,
+            trigger=TriggerDecision(True, "m3"),
+            screen_path=None,
+            pre_death_path=None,
+            pre_death_ts=None,
+        )
+        release.set()
+        for _ in range(100):
+            if not runner._macro_in_flight:
+                break
+            threading.Event().wait(0.02)
+
+    assert seen_reasons == ["m1", "m3"]
+    assert m_show.call_count == 2
+
+    # 2. Async BP Stage 2 plan worker attaches plan to session & vision session
+    draft = _sample_mock_champ_select(finalized=True)
+    fake_plan = PreGamePlan(
+        role_identity="节奏中单",
+        early_game="抢线控巢虫",
+        mid_game="边线推线转中",
+        late_game="大龙区抓单",
+        teamfight_plan="侧翼秒C",
+        compact_memory="抢线控龙",
+        duration_sec=1.2,
+    )
+    with (
+        patch.object(runner._pregame_advisor, "generate_plan_from_draft", return_value=fake_plan),
+        patch.object(runner._session, "warm_session"),
+        patch.object(runner._overlay, "show_pregame_plan") as m_plan_show,
+    ):
+        runner._dispatch_pregame_plan(draft, manual_now=False)
+        for _ in range(100):
+            if not runner._plan_in_flight:
+                break
+            threading.Event().wait(0.02)
+
+    assert runner._session.has_pregame_plan() is True
+    assert m_plan_show.call_count == 1
+
+
+def test_overlay_high_macro_defers_vision_and_persists_drag_position(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    import time as _time
+
+    saved_positions: list[tuple[int, int]] = []
+    cfg = OverlayConfig(x=500, y=58, width=680, pregame_x=100, pregame_y=80)
+    ov = ClickThroughOverlay(
+        cfg,
+        plan_hotkey="f7",
+        on_pregame_position_change=lambda x, y: saved_positions.append((x, y)),
+    )
+
+    # 1. Drag end invokes persistence callback and TOML roundtrip preserves pregame_x/pregame_y
+    ov._is_visible = True
+    ov._current_view = "champ_picks"
+    ov._on_drag_start(SimpleNamespace(x_root=100, y_root=80))  # type: ignore[arg-type]
+    ov._on_drag_motion(SimpleNamespace(x_root=240, y_root=160))  # type: ignore[arg-type]
+    ov._on_drag_end(SimpleNamespace(x_root=240, y_root=160))  # type: ignore[arg-type]
+    assert saved_positions == [(240, 160)]
+
+    tmp_cfg_path = tmp_path / "settings.toml"
+    tmp_cfg_path.write_text("[overlay]\nx = 500\ny = 58\n", encoding="utf-8")
+    loaded = load_config(tmp_cfg_path)
+    save_config_updates(loaded, {"pregame_x": 240, "pregame_y": 160})
+    reloaded = load_config(tmp_cfg_path)
+    assert (reloaded.overlay.pregame_x, reloaded.overlay.pregame_y) == (240, 160)
+
+    # 2. Non-high vision is deferred when a high-urgency macro decision was just shown
+    scheduled: list[tuple[int, Any]] = []
+
+    class FakeRoot:
+        def after(self, ms: int, fn: Any) -> str:
+            scheduled.append((ms, fn))
+            return "after-1"
+
+        def after_cancel(self, _aid: str) -> None:
+            pass
+
+    ov._root = FakeRoot()  # type: ignore[assignment]
+    ov._is_visible = True
+    ov._current_view = "decision"
+    ov._last_high_macro_ts = _time.monotonic()
+    vision = VisionAnalysis(
+        should_notify=True,
+        urgency="medium",
+        next_minute_action="1分钟后控小龙",
+        missing_prediction="打野可能在下半区",
+        reason="小地图信息",
+        next_objective="小龙",
+    )
+    with patch.object(ov, "_render_vision") as m_render:
+        ov._schedule_or_render_vision(vision, "10:00", 8.0)
+        assert m_render.call_count == 0
+        assert len(scheduled) == 1
+        assert scheduled[0][0] >= 200
+        # Executing the deferred callback renders the vision bar
+        scheduled[0][1]()
+        assert m_render.call_count == 1
+
+
+def test_recent_mistake_tags_and_web_ui_vision_and_goals_hot_reload(tmp_path: Path) -> None:
+    import httpx
+    from lol_coach.web_ui import CoachWebApp
+
+    cfg = load_config()
+    cfg.config_path = tmp_path / "settings.toml"
+    cfg.config_path.write_text(
+        '[agy]\nmodel = "gemini-4-hydrogen-low"\nvision_enabled = true\nvision_model = ""\n'
+        '[mindset]\nlearning_goals = []\n',
+        encoding="utf-8",
+    )
+    cfg.archive.matches_dir = tmp_path / "matches"
+    cfg.agy.frames_dir = tmp_path / "frames"
+
+    # 1. Recent mistake tags injected into pre-game & in-game prompts
+    snap = parse_all_game_data(_sample_mock_raw_game_data(), cfg.trigger)
+    session = AgyCoachSession(
+        cfg.agy,
+        cwd=tmp_path,
+        recent_mistake_tags=["没看打野(3次)", "努力过度(2次)"],
+    )
+    prompt = session._build_prompt(
+        snapshot=snap,
+        trigger_reason="test",
+        screen_path=None,
+        is_opening=False,
+        is_manual=False,
+    )
+    assert "近期高频可控失误提醒" in prompt
+    assert "没看打野(3次)" in prompt
+
+    # 2. Web UI exposes vision_enabled / vision_model and hot-reloads learning_goals
+    app = CoachWebApp(cfg)
+    host, port = app.start(host="127.0.0.1", port=0)
+    try:
+        base = f"http://{host}:{port}"
+        r_cfg = httpx.get(f"{base}/api/config", timeout=5.0)
+        assert r_cfg.status_code == 200
+        assert r_cfg.json()["config"]["vision_enabled"] is True
+
+        r_post = httpx.post(
+            f"{base}/api/config",
+            json={"vision_enabled": False, "vision_model": "gemini-4-hydrogen-medium"},
+            timeout=5.0,
+        )
+        assert r_post.status_code == 200
+        assert r_post.json()["config"]["vision_enabled"] is False
+        assert r_post.json()["config"]["vision_model"] == "gemini-4-hydrogen-medium"
+
+        # Simulate running coach controller to verify hot-reload path
+        with (
+            patch.object(app.controller, "status", return_value={"running": True, "pid": 999, "logs": []}),
+            patch.object(app.controller, "reload_learning_goals", return_value=True) as m_reload,
+        ):
+            r_goals = httpx.post(
+                f"{base}/api/mindset/goals",
+                json={"learning_goals": ["推线前先看小地图"]},
+                timeout=5.0,
+            )
+            assert r_goals.status_code == 200
+            body = r_goals.json()
+            assert body["hot_reloaded"] is True
+            assert body["restart_required"] is False
+            assert m_reload.call_count == 1
+    finally:
+        app.stop()
+
 
 
 
